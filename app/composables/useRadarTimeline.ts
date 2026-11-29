@@ -1,16 +1,50 @@
-// Drives the time-lapse animation. Ticks every `tickMs`, holds on the
-// latest frame for `holdMs`.
+// Drives the radar playback. The decisions (one-shot pass, no wrap, interaction
+// defer, replay on a newer newest frame, reduced motion) are pure functions in
+// lib/radarTimeline.ts; this file owns the reactive state, the timers and the
+// browser listeners.
 //
-// The animation freezes on its current frame while the user interacts and
-// resumes shortly after they stop:
-//  - hold() is called by the map for drags, zooms, wheel, touch and keys
-//    (and by page scroll below), and every call restarts the idle timer;
-//  - it also stays frozen for prefers-reduced-motion and hidden tabs.
+// The playback is a ONE-SHOT PASS: a start frame to the newest, a short hold on
+// the newest, then it stops. It starts on app open, on a play press and whenever
+// a fetch brings a newer newest frame. The start is the LAST VIEWED frame (by
+// its timestamp, so it survives the list shifting on each refresh), or the oldest
+// frame when that frame is no longer in the list. The last viewed time is kept
+// in localStorage (LAST_FRAME_STORAGE_KEY), so a return visit resumes there too.
+// A pass that is due while the user is scrubbing or hovering the timeline (or the
+// tab is hidden) waits until the page is free.
 //
 // `speed` is a multiplier: 0.5 = half speed (slower), 2 = double speed.
-// Default is 1x = 1500ms per frame.
+// Default is 1x = 1500ms per frame, 2400ms hold on the newest frame.
 
 import type { RadarFrame } from './useRadarApi'
+import {
+  indexOfFrameTime,
+  initialPassState,
+  newestTimeMs,
+  pause as pauseState,
+  play as playState,
+  readLastFrameMs,
+  requestReplay,
+  seekTo,
+  setFrames,
+  setHidden,
+  setInteracting,
+  setReduced,
+  startIndexFor,
+  tick,
+  timerFor,
+  writeLastFrameMs,
+  type KeyValueStorage,
+  type PassState,
+} from '~/lib/radarTimeline'
+
+// localStorage, or null when unavailable (SSR, private mode, blocked storage).
+function browserStorage(): KeyValueStorage | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null
+  } catch {
+    return null
+  }
+}
 
 // Resume this long after the last interaction.
 const INTERACTION_IDLE_MS = 1200
@@ -18,10 +52,7 @@ const INTERACTION_IDLE_MS = 1200
 const SCROLL_IDLE_MS = 400
 
 export const useRadarTimeline = (frames: Ref<RadarFrame[]>) => {
-  const idx = ref(0)
-  const playing = ref(true)
-  const prefersReduced = ref(false)
-  const interacting = ref(false)
+  const state = ref<PassState>(initialPassState())
   const speed = ref(1)
   const baseTickMs = 1500
   const baseHoldMs = 2400
@@ -29,107 +60,120 @@ export const useRadarTimeline = (frames: Ref<RadarFrame[]>) => {
   const tickMs = computed(() => Math.round(baseTickMs / speed.value))
   const holdMs = computed(() => Math.round(baseHoldMs / speed.value))
 
+  const idx = computed(() => state.value.idx)
+  const playing = computed(() => state.value.playing)
+  const interacting = computed(() => state.value.interacting)
+  const currentFrame = computed(() => frames.value[idx.value] ?? null)
+
   let timer: ReturnType<typeof setTimeout> | null = null
   let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let mounted = false
+  let reduceMq: MediaQueryList | null = null
+  // Timestamp (ms) of the frame on screen. Read from storage on mount; updated
+  // on every change of the displayed frame and written back.
+  let lastViewedMs: number | null = null
 
-  const onReduceMotionChange = (e: MediaQueryListEvent) => {
-    prefersReduced.value = e.matches
+  // Records the frame shown at `i` in the current list as the last viewed one.
+  function noteViewed(i: number) {
+    const f = frames.value[i]
+    if (!f) return
+    const t = Date.parse(f.time_utc)
+    if (!Number.isFinite(t) || t === lastViewedMs) return
+    lastViewedMs = t
+    writeLastFrameMs(browserStorage(), t)
   }
 
-  // Freeze the animation now; it resumes `idleMs` after the last call.
+  // The timer only depends on what the next step is and when, so a change that
+  // leaves those alone must not restart the wait (that would stall the pass).
+  const scheduleKey = (s: PassState) => `${timerFor(s)}|${s.idx}|${s.length}`
+
+  function schedule() {
+    if (timer) clearTimeout(timer)
+    timer = null
+    if (!mounted) return
+    const kind = timerFor(state.value)
+    if (kind) timer = setTimeout(onTimer, kind === 'hold' ? holdMs.value : tickMs.value)
+  }
+
+  function onTimer() {
+    timer = null
+    commit(tick(state.value))
+  }
+
+  function commit(next: PassState) {
+    const prev = state.value
+    if (next === prev) return
+    state.value = next
+    // The index is into the list as it is now, so the viewed time is read here.
+    // noteViewed skips it when the time has not changed.
+    noteViewed(next.idx)
+    if (scheduleKey(next) !== scheduleKey(prev)) schedule()
+  }
+
+  // Frame list changes. The playhead follows the last viewed frame by time; a
+  // newer newest frame asks for one pass from there (or the oldest, if gone).
+  watch(frames, (f) => {
+    commit(setFrames(state.value, f.length, newestTimeMs(f), indexOfFrameTime(f, lastViewedMs)))
+  })
+
+  // Freeze the animation now; it resumes `idleMs` after the last call. The
+  // map calls this on drags, zooms, wheel, touch and keys; the timeline bar on
+  // scrub and hover.
   const hold = (idleMs = INTERACTION_IDLE_MS) => {
-    interacting.value = true
+    commit(setInteracting(state.value, true))
     if (idleTimer) clearTimeout(idleTimer)
     idleTimer = setTimeout(() => {
-      interacting.value = false
+      idleTimer = null
+      commit(setInteracting(state.value, false))
     }, idleMs)
   }
 
   const onWindowScroll = () => hold(SCROLL_IDLE_MS)
 
-  const isHidden = ref(false)
   const onVisibilityChange = () => {
-    isHidden.value = typeof document !== 'undefined' && document.hidden
+    commit(setHidden(state.value, typeof document !== 'undefined' && document.hidden))
   }
 
-  const canPlay = computed(
-    () =>
-      playing.value &&
-      !prefersReduced.value &&
-      !interacting.value &&
-      !isHidden.value &&
-      frames.value.length > 0,
-  )
-
-  const scheduleNext = () => {
-    if (!canPlay.value) return
-    // Replace any pending tick. Several callers (frames watcher, canPlay
-    // watcher, play) each re-schedule; without clearing first, parallel
-    // chains advance idx faster than the tick rate and it races past the end.
-    if (timer) clearTimeout(timer)
-    // Always clamp against the CURRENT length at fire time, not the length
-    // when this timer was created. The frame list grows as stations finish
-    // loading (and changes wholesale on a product switch), so an index that
-    // was valid when the timer was scheduled can be stale by the time it
-    // fires. Without this the playhead walked past the end and the UI showed
-    // "12 / 11" with an empty currentFrame.
-    const wait = idx.value >= frames.value.length - 1 ? holdMs.value : tickMs.value
-    timer = setTimeout(() => {
-      const last = frames.value.length - 1
-      idx.value = idx.value >= last ? 0 : idx.value + 1
-      scheduleNext()
-    }, wait)
+  const onReduceMotionChange = (e: MediaQueryListEvent) => {
+    commit(setReduced(state.value, e.matches))
   }
 
-  watch(frames, (f) => {
-    if (!f?.length) return
-    // Wrap rather than clamp when the new list is shorter: clamping leaves the
-    // playhead parked on the last frame instead of restarting the cycle.
-    if (idx.value > f.length - 1) idx.value = 0
-    if (canPlay.value) scheduleNext()
-  })
-
-  // Re-evaluate scheduling whenever any condition flips
-  watch(canPlay, (ok) => {
-    if (timer) { clearTimeout(timer); timer = null }
-    if (ok) scheduleNext()
-  })
-
-  const play = () => { playing.value = true }
-  const pause = () => { playing.value = false }
-  const seek = (i: number) => {
-    if (frames.value.length === 0) return
-    idx.value = Math.max(0, Math.min(frames.value.length - 1, i))
-  }
+  // A pass from the last viewed frame (the oldest when it is gone).
+  const play = () => commit(playState(state.value, startIndexFor(frames.value, lastViewedMs)))
+  const pause = () => commit(pauseState(state.value))
+  const seek = (i: number) => commit(seekTo(state.value, i))
   const setSpeed = (s: number) => {
     speed.value = Math.max(0.25, Math.min(4, s))
+    schedule()
   }
 
-  // Guard the index: a stale idx (frames shrank since it was set) must not
-  // read past the end, which is what produced the empty "--:--" timestamp.
-  const currentFrame = computed(() => {
-    const f = frames.value[idx.value]
-    return f ?? null
-  })
-
   onMounted(() => {
-    if (typeof window !== 'undefined') {
-      const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
-      prefersReduced.value = mq.matches
-      mq.addEventListener('change', onReduceMotionChange)
-      window.addEventListener('scroll', onWindowScroll, { passive: true })
-      document.addEventListener('visibilitychange', onVisibilityChange)
-      if (canPlay.value) scheduleNext()
-    }
+    if (typeof window === 'undefined') return
+    reduceMq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    mounted = true
+    // Client only: the last viewed frame from a previous visit (null if none).
+    // Read once, before any commit, because a commit records the frame shown.
+    const resumeMs = readLastFrameMs(browserStorage())
+    lastViewedMs = resumeMs
+    let s = setHidden(state.value, typeof document !== 'undefined' && document.hidden)
+    s = setReduced(s, reduceMq.matches)
+    s = setFrames(s, frames.value.length, newestTimeMs(frames.value), indexOfFrameTime(frames.value, resumeMs))
+    // App open: one pass from the last viewed frame (the oldest if it is gone) to the newest, then stop.
+    commit(requestReplay(s, startIndexFor(frames.value, resumeMs)))
+    schedule()
+    reduceMq.addEventListener('change', onReduceMotionChange)
+    window.addEventListener('scroll', onWindowScroll, { passive: true })
+    document.addEventListener('visibilitychange', onVisibilityChange)
   })
 
   onUnmounted(() => {
+    mounted = false
     if (timer) clearTimeout(timer)
+    timer = null
     if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = null
     if (typeof window !== 'undefined') {
-      window
-        .matchMedia('(prefers-reduced-motion: reduce)')
-        .removeEventListener('change', onReduceMotionChange)
+      reduceMq?.removeEventListener('change', onReduceMotionChange)
       window.removeEventListener('scroll', onWindowScroll)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }

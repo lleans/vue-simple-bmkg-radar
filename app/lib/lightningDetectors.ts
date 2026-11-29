@@ -149,8 +149,11 @@ export function sensorsVisible(layerOn: boolean): boolean {
 
 // --- Animation (the hovered strike's lines and sensor pulses) ---------------
 
-/** Line colour for a detector line: the same teal the sensor rings use. */
-export const DETECTOR_LINE_COLOR = '#2DD4BF'
+/** Line colour for a detector line: blue, the same as the online sensor markers. */
+export const DETECTOR_LINE_COLOR = '#3B82F6'
+
+/** Colour of the pulse on each detecting sensor: still teal, as before. */
+export const DETECTOR_PULSE_COLOR = '#2DD4BF'
 
 /** Dash pattern of the line, in CSS px: [on, off]. */
 export const DETECTOR_DASH: readonly [number, number] = [6, 6]

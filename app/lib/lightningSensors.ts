@@ -190,8 +190,8 @@ export function sensorMarkers(
 
 // A sensor is a RING, never a filled strike dot, so the two layers cannot be
 // confused. Two accents, by online state.
-export const SENSOR_ONLINE_COLOR = '#2DD4BF' // teal
-export const SENSOR_OFFLINE_COLOR = '#9CA3AF' // grey
+export const SENSOR_ONLINE_COLOR = '#3B82F6' // blue
+export const SENSOR_OFFLINE_COLOR = '#1E3A8A' // dark blue, so online and offline stay apart
 
 export function sensorColor(s: Pick<LightningSensor, 'online'>): string {
   return s.online ? SENSOR_ONLINE_COLOR : SENSOR_OFFLINE_COLOR
