@@ -6,6 +6,7 @@
 import type { RadarProductCode } from './radarProducts'
 import { withRetry } from './useRadarFetch'
 import { withCorsReadableFrame } from '~/lib/radarFrameUrl'
+import { refreshCacheQuery } from '~/lib/radarTimeline'
 
 export interface RadarStation {
   id: string
@@ -73,6 +74,23 @@ interface Envelope<T> {
   message?: string
 }
 
+/**
+ * Typical nowcast answers in ~0.3 s. A request that never answers would hold the
+ * station's in-flight slot, and the radar poll waits on it, so the refresh would
+ * stop for good. A deadline makes every request finish one way or the other.
+ */
+const PRODUCT_TIMEOUT_MS = 20_000
+
+async function fetchWithDeadline<T>(url: string, ms = PRODUCT_TIMEOUT_MS): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ms)
+  try {
+    return await $fetch<T>(url, { signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** Return a copy of `record` without `key` (used to clear failures). */
 function omit<T>(record: Record<string, T>, key: string): Record<string, T> {
   if (!(key in record)) return record
@@ -129,11 +147,13 @@ export const useRadarApi = () => {
   // than the API answers, so callers may ask for the same station again.
   const inflight = new Map<string, Promise<RadarProduct | null>>()
 
-  const fetchProduct = (stationId: string): Promise<RadarProduct | null> => {
+  // `force` skips the cache and the failure backoff: the tab-return refresh uses
+  // it to pull the newest frame list and latest times for the stations in view.
+  const fetchProduct = (stationId: string, force = false): Promise<RadarProduct | null> => {
     const code = product.value
     const cached = productsByStation.value[stationId]
-    if (cached && cached.product === code) return Promise.resolve(cached)
-    if (failedStations.value[stationId]) return Promise.resolve(null)
+    if (!force && cached && cached.product === code) return Promise.resolve(cached)
+    if (!force && failedStations.value[stationId]) return Promise.resolve(null)
     const key = `${stationId}:${code}`
     const running = inflight.get(key)
     if (running) return running
@@ -145,7 +165,7 @@ export const useRadarApi = () => {
         // Transient failures (no CORS header from a mid-deploy instance) are
         // retried; a real API answer is returned as-is.
         const res = await withRetry(() =>
-          $fetch<Envelope<RadarProduct>>(`${base}/api/nowcast/${stationId}?product=${code}&resolution=${resolution.value}`),
+          fetchWithDeadline<Envelope<RadarProduct>>(`${base}/api/nowcast/${stationId}?product=${code}&resolution=${resolution.value}${refreshCacheQuery(force, Date.now())}`),
         )
         // The product may have been switched while in flight: drop the
         // stale answer instead of mixing products on the map.
@@ -194,12 +214,12 @@ export const useRadarApi = () => {
   }
 
   // Fetch the given stations only (the ones in view), with bounded concurrency.
-  const fetchProducts = async (ids: string[], concurrency = 6) => {
+  const fetchProducts = async (ids: string[], concurrency = 6, force = false) => {
     let cursor = 0
     const worker = async () => {
       while (cursor < ids.length) {
         const id = ids[cursor++]
-        if (id) await fetchProduct(id)
+        if (id) await fetchProduct(id, force)
       }
     }
     await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker))

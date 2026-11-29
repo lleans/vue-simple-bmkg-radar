@@ -14,6 +14,7 @@ import { useRadarApi, zoomToResolution, type RadarFrame, type RadarStation, type
 import { useLightning, type LightningStrike } from '~/composables/useLightning'
 import { useStationCatalog, catalogIndex } from '~/composables/useStationCatalog'
 import { strikeColor, strikeDisplay } from '~/lib/lightningLive'
+import { inPaddedBounds, nearestWithin, viewPadFraction, type GeoBounds } from '~/lib/mapBounds'
 import { createRepaintTicker, strikeOpacity } from '~/lib/lightningAge'
 import {
   SENSOR_HIT_PX,
@@ -36,8 +37,23 @@ import {
 } from '~/lib/soundPing'
 import { pickNewStrikes, playLightningZap, soundAllowed, soundButtonVisible, takeSoundSlot } from '~/lib/lightningSound'
 import {
+  LIGHTNING_ENABLED_KEY,
+  LIGHTNING_SOUND_KEY,
+  browserPrefsStorage,
+  readLightningPrefs,
+  soundAfterLayerToggle,
+  writeBoolPref,
+} from '~/lib/lightningPrefs'
+import {
+  advanceLiveWindowEnd,
+  shouldPollRadar,
+  shouldRefetchOnReturn,
+  shouldRefreshLightningOnReturn,
+} from '~/lib/radarTimeline'
+import {
   DETECTOR_DASH,
   DETECTOR_LINE_COLOR,
+  DETECTOR_PULSE_COLOR,
   dashOffsetPx,
   detectorTargets,
   pulsePhase,
@@ -83,14 +99,16 @@ const {
   sensors: lightningSensors,
   sensorsLayerOn: lightningSensorsLayerOn,
   enabled: lightningEnabled,
+  lastRestAt: lightningLastRestAt,
+  fetchLightning,
   startAutoRefresh: startLightningRefresh,
   stopAutoRefresh: stopLightningRefresh,
 } = useLightning()
 
 // --- Lightning sound cue ---------------------------------------------------
 // A short synthesized zap when NEW socket strikes arrive (see
-// lib/lightningSound.ts). Off until the user turns the speaker on: the choice
-// lives in this ref only and is deliberately not persisted.
+// lib/lightningSound.ts). Off until the user turns the speaker on, and then
+// remembered across visits (see the persisted-preferences block below).
 const lightningSoundOn = ref(false)
 // Strike keys already sounded, and the play timestamps inside the last second
 // (the rate limit). Plain module refs, not reactive: nothing renders them.
@@ -104,8 +122,52 @@ const soundRings = ref<SoundRing[]>([])
 // prefers-reduced-motion: no ping ring at all, as asked.
 const reducedMotion = ref(false)
 
+// --- Persisted preferences -------------------------------------------------
+// Both choices — the lightning layer and the sound cue — survive a reload
+// (lib/lightningPrefs.ts). They are READ only in onMounted, never during setup:
+// the server rendered the defaults (layer off, sound off), so reading the saved
+// values earlier would make the first client render differ from the HTML and
+// Vue would report a hydration mismatch. Until mount, both stay off.
+// `prefsReady` keeps the pre-mount defaults from overwriting what is saved.
+const prefsReady = ref(false)
+
+/**
+ * The Lightning button. Turning the layer ON turns the sound ON as well (the
+ * rule lives in lightningPrefs.soundAfterLayerToggle): a visitor who switches
+ * the layer on hears the cue by default and can still mute it with the
+ * speaker. Turning the layer off leaves the sound choice untouched — the
+ * speaker button only hides with the layer (soundButtonVisible).
+ *
+ * The restored values on page load do NOT go through here, so a saved
+ * sound=off with layer=on stays off until the user presses the speaker.
+ */
+function toggleLightningLayer() {
+  const next = !lightningEnabled.value
+  lightningEnabled.value = next
+  lightningSoundOn.value = soundAfterLayerToggle(lightningSoundOn.value, next)
+}
+
+// Every change of either choice is written straight through, so the two keys
+// always match what is on screen. A blocked or full localStorage is a silent
+// no-op (writeBoolPref swallows it) — the toggle still works for this visit.
+watch(lightningEnabled, (on) => {
+  if (!prefsReady.value) return
+  writeBoolPref(browserPrefsStorage(), LIGHTNING_ENABLED_KEY, on)
+})
+watch(lightningSoundOn, (on) => {
+  if (!prefsReady.value) return
+  writeBoolPref(browserPrefsStorage(), LIGHTNING_SOUND_KEY, on)
+})
+
 function syncTabHidden() {
   tabHidden.value = typeof document !== 'undefined' && document.hidden
+}
+
+// The existing visibilitychange listener also refreshes the data when the tab
+// comes back (refreshOnReturn, defined with the timeline below).
+function onTabVisibilityChange() {
+  syncTabHidden()
+  if (!tabHidden.value) void refreshOnReturn()
 }
 
 // prefers-reduced-motion: the sound-travel ping is decoration, so it is off
@@ -312,13 +374,19 @@ function drawLightning() {
   // Sensors sit UNDER the strike dots: a strike is the transient event, a
   // sensor is the stationary station that detected it. They follow the
   // lightning layer (there is no separate toggle).
-  drawSensors(ctx, w, h)
+  // The view box is read once per draw and shared by the sensor and strike
+  // loops. It is a cheap lon/lat pre-filter, so off-screen points skip project().
+  const geo = viewBounds(map)
+  drawSensors(ctx, w, h, geo)
   if (!lightningEnabled.value) return
+  // Same 20 px screen margin as the projected check below.
+  const strikePad = viewPadFraction(w, h, 20)
   // One clock reading for the whole pass, so every strike is aged against the
   // same instant and the fade cannot step between two strikes drawn in the
   // same frame.
   const nowMs = Date.now()
   for (const s of lightningStrikes.value) {
+    if (!inPaddedBounds(s.lat, s.lon, geo, strikePad)) continue
     const p = map.project([s.lon, s.lat])
     if (p.x < -20 || p.y < -20 || p.x > w + 20 || p.y > h + 20) continue
     // CG strikes bright yellow, IC (in-cloud) a paler tone, unknown gold.
@@ -346,13 +414,16 @@ function drawLightning() {
 }
 
 // Sensor markers: a small RING per station, never the filled strike dot, so
-// the two layers cannot be mistaken for one another. Teal when the sensor is
-// online, grey when it is not. Drawn only while the lightning layer is on (no
+// the two layers cannot be mistaken for one another. Red when the sensor is
+// online, dark red when it is not. Drawn only while the lightning layer is on (no
 // separate sensors switch) AND the socket is live (the sensor list is emptied
 // when it drops, so an empty list is already the "not live" case).
-function drawSensors(ctx: CanvasRenderingContext2D, w: number, h: number) {
+function drawSensors(ctx: CanvasRenderingContext2D, w: number, h: number, geo: GeoBounds) {
   if (!map || !sensorsShown.value) return
+  // Same 12 px screen margin as the projected check below.
+  const pad = viewPadFraction(w, h, 12)
   for (const m of sensorMarkerList.value) {
+    if (!inPaddedBounds(m.lat, m.lon, geo, pad)) continue
     const p = map.project([m.lon, m.lat])
     if (p.x < -12 || p.y < -12 || p.x > w + 12 || p.y > h + 12) continue
     ctx.beginPath()
@@ -370,7 +441,7 @@ function drawSensors(ctx: CanvasRenderingContext2D, w: number, h: number) {
   }
 }
 
-// The detector lines for the HOVERED strike: a thin teal line from the strike
+// The detector lines for the HOVERED strike: a thin red line from the strike
 // to each sensor that detected it, with a slow marching dash, plus a pulsing
 // ring on each of those sensors. Everything is derived from hoverStartedMs in
 // this one pass, so there is no animation timer: the map's render loop and a
@@ -385,7 +456,7 @@ function drawDetectorLines(ctx: CanvasRenderingContext2D) {
   const origin = m.project([strike.lng, strike.lat])
   const points = targets.map(t => m.project([t.lon, t.lat]))
 
-  // 1. The line itself: a thin dashed teal line. A soft dark under-line keeps
+  // 1. The line itself: a thin dashed red line. A soft dark under-line keeps
   //    it visible over a bright radar frame.
   for (const p of points) {
     ctx.beginPath()
@@ -418,7 +489,7 @@ function drawDetectorLines(ctx: CanvasRenderingContext2D) {
       ctx.beginPath()
       ctx.arc(p.x, p.y, ring.radius, 0, Math.PI * 2)
       ctx.globalAlpha = ring.alpha
-      ctx.strokeStyle = DETECTOR_LINE_COLOR
+      ctx.strokeStyle = DETECTOR_PULSE_COLOR
       ctx.lineWidth = 1.5
       ctx.stroke()
     }
@@ -461,17 +532,26 @@ function drawSoundRings(ctx: CanvasRenderingContext2D, w: number, h: number) {
   if (alive.length > 0) map.triggerRepaint()
 }
 
+// The map view as a plain lon/lat box, for the geographic pre-filter.
+function viewBounds(m: MaplibreMap): GeoBounds {
+  const b = m.getBounds()
+  return { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() }
+}
+
 // Nearest visible strike within the hit radius of a CSS-px point, or null.
+// The geographic pre-filter skips strikes that cannot be within LIGHTNING_HIT_PX
+// of the point, so a hit test does not project every strike.
 function nearestLightningStrike(pt: { x: number, y: number }): LightningStrike | null {
   if (!map || !lightningEnabled.value) return null
-  let best: LightningStrike | null = null
-  let bestD = LIGHTNING_HIT_PX * LIGHTNING_HIT_PX
-  for (const s of lightningStrikes.value) {
-    const p = map.project([s.lon, s.lat])
-    const d = (p.x - pt.x) ** 2 + (p.y - pt.y) ** 2
-    if (d <= bestD) { bestD = d; best = s }
-  }
-  return best
+  const css = map.getCanvas()
+  return nearestWithin(
+    pt,
+    lightningStrikes.value,
+    (lon, lat) => map!.project([lon, lat]),
+    LIGHTNING_HIT_PX,
+    viewBounds(map),
+    viewPadFraction(css.clientWidth, css.clientHeight, LIGHTNING_HIT_PX),
+  )
 }
 
 // Nearest sensor within SENSOR_HIT_PX (10 px), or null. Pure helper does the
@@ -481,12 +561,13 @@ function nearestSensorAt(pt: { x: number, y: number }): SensorMarker | null {
   return nearestSensor(pt, sensorMarkerList.value, (lon, lat) => map!.project([lon, lat]), SENSOR_HIT_PX)
 }
 
-function updateLightningHover(pt: { x: number, y: number }) {
+// `hit` is the strike under the pointer, computed ONCE by the caller
+// (handleMapMove) and shared with the cursor. It is null while a VCUT or point
+// tool is active.
+function updateLightningHover(pt: { x: number, y: number }, hit: LightningStrike | null) {
   if (!map) return
-  const pickingTool = vcutMode.value || pointMode.value
   // The strike hit test keeps PRIORITY: when a strike and a sensor are both
   // under the pointer, the strike card wins and no sensor card is shown.
-  const hit = pickingTool ? null : nearestLightningStrike(pt)
   if (!hit) {
     if (hoveredStrike.value) hoveredStrike.value = null
     if (hoveredDetectors.value.length > 0) hoveredDetectors.value = []
@@ -555,6 +636,14 @@ const vcutResult = ref<RadarVcut | null>(null)
 // Keeps a fetch that is still in flight from reopening the dialog on arrival;
 // requestVcut() clears it so a freshly drawn cut always shows.
 const vcutDismissed = ref(false)
+// A request that never answers must not leave the spinner on: it is aborted
+// after this long. The proxy answers in a few seconds (typically under 4 s).
+const VCUT_TIMEOUT_MS = 30_000
+// Each request gets a sequence number. Only the newest may set the result, so a
+// radar picked mid-load (or a playhead re-run) cannot land a stale result. The
+// older requests are NOT aborted: during playback a re-run fires about every
+// 1.5 s, and aborting the previous one would starve every request.
+let vcutRequestSeq = 0
 const vcutDialogOpen = computed(() =>
   (vcutLoading.value || !!vcutResult.value || !!vcutError.value) && !vcutDismissed.value,
 )
@@ -585,6 +674,14 @@ const vcutAnchor = computed<{ lat: number, lon: number } | null>(() => {
   if (vcutStart.value && vcutEnd.value) {
     return { lat: (vcutStart.value[1] + vcutEnd.value[1]) / 2, lon: (vcutStart.value[0] + vcutEnd.value[0]) / 2 }
   }
+  return null
+})
+
+// The radar the cut is drawn from, shown in the dialog from the start: the one
+// the user picked, else the nearest to the line (the same auto-pick requestVcut uses).
+const vcutPickedStationId = computed<string | null>(() => {
+  if (vcutStationId.value) return vcutStationId.value
+  if (vcutStart.value && vcutEnd.value) return vcutStationFor(vcutStart.value, vcutEnd.value)?.id ?? null
   return null
 })
 
@@ -718,6 +815,11 @@ function formatUtcMinute(date: Date): string {
   return `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}${String(date.getUTCDate()).padStart(2, '0')}${String(date.getUTCHours()).padStart(2, '0')}${String(date.getUTCMinutes()).padStart(2, '0')}`
 }
 
+// "lat, lon" label such as "-7.100°, +112.200°", as the Rain Perception panel writes its point.
+function formatCoord(lat: number, lon: number): string {
+  return `${lat >= 0 ? '+' : ''}${lat.toFixed(3)}°, ${lon >= 0 ? '+' : ''}${lon.toFixed(3)}°`
+}
+
 function vcutStationFor(start: [number, number], end: [number, number]) {
   const midpoint: [number, number] = [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2]
   let nearest: RadarStation | null = null
@@ -824,6 +926,10 @@ async function requestVcut(start: [number, number], end: [number, number]) {
     return
   }
   const date = new Date(picked.ms)
+  // Only the newest request may set the result (see vcutRequestSeq).
+  const seq = ++vcutRequestSeq
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), VCUT_TIMEOUT_MS)
   vcutLoading.value = true
   vcutError.value = ''
   try {
@@ -833,9 +939,9 @@ async function requestVcut(start: [number, number], end: [number, number]) {
       datetime: formatUtcMinute(date),
       resolution: resolution.value,
     })
-    const res = await $fetch<RadarEnvelope<RadarVcut>>(`${base}/api/vcut/${station.id}?${params}`)
-    // Dismissed while in flight: drop the result so it can't linger as hidden state.
-    if (vcutDismissed.value) return
+    const res = await $fetch<RadarEnvelope<RadarVcut>>(`${base}/api/vcut/${station.id}?${params}`, { signal: controller.signal })
+    // Dismissed or superseded while in flight: drop the result.
+    if (vcutDismissed.value || seq !== vcutRequestSeq) return
     if (!res.ok) throw envelopeError(res, 'Could not generate vertical cut.')
     if (!res.data?.image_url || /\/nodata\.png(?:$|\?)/i.test(res.data.image_url)) {
       throw new Error('No vertical-cut data is available for that time. Try a different line or a more recent observation.')
@@ -845,10 +951,11 @@ async function requestVcut(start: [number, number], end: [number, number]) {
     // Surface a short, user-readable message; the raw URL/status stays in
     // the console for debugging.
     console.warn('[radar] vcut failed', e)
-    if (vcutDismissed.value) return
+    if (vcutDismissed.value || seq !== vcutRequestSeq) return
     vcutError.value = friendlyVcutError(e)
   } finally {
-    vcutLoading.value = false
+    clearTimeout(timer)
+    if (seq === vcutRequestSeq) vcutLoading.value = false
   }
 }
 
@@ -903,6 +1010,10 @@ function formatUpstreamDetail(e: unknown): string {
 }
 
 function friendlyVcutError(e: unknown): string {
+  // Our own timeout (see VCUT_TIMEOUT_MS) aborts the request.
+  if ((e as { name?: string })?.name === 'AbortError') {
+    return 'The radar proxy took too long to answer. Try again.'
+  }
   // Surface a short, user-readable reason, keeping the proxy's own upstream
   // message (and its code/status) instead of ofetch's "[GET] <url>: 502" text.
   const { message, code } = upstreamErrorParts(e)
@@ -1049,14 +1160,17 @@ function handleMapClick(e: maplibregl.MapMouseEvent) {
 
 function handleMapMove(e: maplibregl.MapMouseEvent) {
   const pickingTool = vcutMode.value || pointMode.value
+  // ONE strike hit test per pointer move. The cursor and the hover card both use
+  // this result, so the strikes are not projected twice.
+  const hit = pickingTool ? null : nearestLightningStrike(e.point)
   if (map) {
-    const onStrike = !pickingTool && !!nearestLightningStrike(e.point)
+    const onStrike = !!hit
     // A sensor ring is hoverable too, so the pointer cursor covers both (the
     // strike keeps priority when both are under the pointer).
     const onSensor = !onStrike && !pickingTool && !!nearestSensorAt(e.point)
     map.getCanvas().style.cursor = pickingTool ? 'crosshair' : (onStrike || onSensor) ? 'pointer' : ''
   }
-  updateLightningHover(e.point)
+  updateLightningHover(e.point, hit)
 }
 
 // Client-side image cache with request de-duplication.
@@ -1538,21 +1652,27 @@ function frameTime(frame: RadarFrame): number | null {
 // same array index across stations (the source of mismatched/blank moments).
 const liveWindowEnd = ref(0)
 const liveWindowCaptured = ref(false)
-watch(productsByStation, (products) => {
-  // Capture the live window once, when the first viewport feed arrives. Do not
-  // move the timeline as the user pans into a station with a slightly newer
-  // scan; stations align to this stable one-hour clock and hold their last
-  // available frame between their own scans.
-  if (liveWindowCaptured.value) return
+// The newest scan time across every cached station product (0 when none).
+function newestProductTime(): number {
   let newest = 0
-  for (const p of Object.values(products)) {
+  for (const p of Object.values(productsByStation.value)) {
     for (const f of p?.last_hour ?? []) {
       const t = frameTime(f)
       if (t && t > newest) newest = t
     }
   }
+  return newest
+}
+watch(productsByStation, () => {
+  // Capture the live window once, when the first viewport feed arrives. Do not
+  // move the timeline as the user pans into a station with a slightly newer
+  // scan; stations align to this one-hour clock and hold their last available
+  // frame between their own scans. The window ends at the newest scan, which
+  // moves forward only (see advanceLiveWindowEnd).
+  if (liveWindowCaptured.value) return
+  const newest = newestProductTime()
   if (newest) {
-    liveWindowEnd.value = Math.floor(newest / LIVE_STEP_MS) * LIVE_STEP_MS
+    liveWindowEnd.value = advanceLiveWindowEnd(0, newest)
     liveWindowCaptured.value = true
   }
 }, { immediate: true })
@@ -1578,6 +1698,59 @@ const framesRef = computed<RadarFrame[]>(() =>
 
 const { idx: frameIdx, playing, currentFrame, play, pause, seek, speed, setSpeed, hold } =
   useRadarTimeline(framesRef)
+
+// --- Refresh on tab return and the periodic poll ---------------------------
+// Both paths re-read the visible stations' products from the server (bypassing
+// the product cache) and move the live one-hour window forward to the newest
+// scan. A newer scan found by either one moves the timeline, and that starts the
+// replay (shouldReplay in lib/radarTimeline.ts). Without the poll, an idle page
+// never saw a newer frame.
+//
+// - Tab return: at most once a minute (shouldRefetchOnReturn). The lightning
+//   REST list is refetched on return too when it is more than 5 minutes old.
+// - Poll: every RADAR_POLL_MS while the page is visible and the map exists
+//   (shouldPollRadar). A tick is skipped while the previous refresh is still in
+//   flight, so ticks never stack.
+const RADAR_POLL_MS = 60_000
+
+// Live mode only: the window follows the newest scan. Other modes keep their window.
+function advanceLiveWindowToNewest() {
+  if (mode.value !== 'live') return
+  liveWindowEnd.value = advanceLiveWindowEnd(liveWindowEnd.value, newestProductTime())
+}
+
+// Every station, not only those in view: a station that scrolled away must not
+// keep stale frames, and the window end is the newest scan anywhere (see
+// advanceLiveWindowEnd). Six at a time, so the proxy sees a steady trickle.
+async function refreshVisibleProducts() {
+  const ids = stations.value.map(s => s.id)
+  if (ids.length) await fetchProducts(ids, 6, true)
+  advanceLiveWindowToNewest()
+}
+
+let lastReturnRefetchMs: number | null = null
+async function refreshOnReturn() {
+  const now = Date.now()
+  if (shouldRefetchOnReturn(lastReturnRefetchMs, now)) {
+    lastReturnRefetchMs = now
+    await refreshVisibleProducts()
+  }
+  if (lightningEnabled.value && shouldRefreshLightningOnReturn(lightningLastRestAt.value, now)) {
+    void fetchLightning()
+  }
+}
+
+let radarPollTimer: ReturnType<typeof setInterval> | null = null
+let radarPollInFlight = false
+async function pollRadar() {
+  if (!map || !shouldPollRadar(document.hidden, radarPollInFlight)) return
+  radarPollInFlight = true
+  try {
+    await refreshVisibleProducts()
+  } finally {
+    radarPollInFlight = false
+  }
+}
 
 // The VCUT follows the seekbar: when the playhead moves and a cut is already
 // drawn, the cut is re-requested for the new frame after it settles (see
@@ -2099,10 +2272,20 @@ onMounted(async () => {
   }
   setupReducedMotion()
   syncTabHidden()
-  document.addEventListener('visibilitychange', syncTabHidden)
+  document.addEventListener('visibilitychange', onTabVisibilityChange)
+  radarPollTimer = setInterval(() => { void pollRadar() }, RADAR_POLL_MS)
   syncIsMobile()
   window.addEventListener('resize', syncIsMobile, { passive: true })
   setupResizeObserver()
+
+  // Restore the saved lightning layer and sound choices. Client-only, after
+  // mount, so SSR and the first client render agree (see the block above).
+  // The layer restore goes through useState, so useLightning starts its REST
+  // poll and socket the moment it is switched on, exactly like a toggle.
+  const savedPrefs = readLightningPrefs(browserPrefsStorage())
+  lightningEnabled.value = savedPrefs.enabled
+  lightningSoundOn.value = savedPrefs.sound
+  prefsReady.value = true
 
   // Stations and visitor IP location run in parallel.
   // Using visitor region directly avoids opening to the entire country,
@@ -2139,7 +2322,9 @@ onUnmounted(() => {
   resizeObserver?.disconnect()
   resizeObserver = null
   vcutRerun.cancel()
-  document.removeEventListener('visibilitychange', syncTabHidden)
+  document.removeEventListener('visibilitychange', onTabVisibilityChange)
+  if (radarPollTimer) clearInterval(radarPollTimer)
+  radarPollTimer = null
   fadeTicker.stop()
   stopLightningRefresh()
   map?.remove()
@@ -2150,6 +2335,8 @@ onUnmounted(() => {
 
 function handleSeek(e: Event) {
   const v = parseInt((e.target as HTMLInputElement).value, 10)
+  // Scrubbing freezes the pass; a replay that is due waits until it stops.
+  hold()
   if (!Number.isNaN(v)) seek(v)
 }
 
@@ -2314,7 +2501,7 @@ const tzAbbrev = computed(() => {
           aria-label="Lightning sensor details"
         >
           <div class="rounded-xl border border-border/60 bg-popover px-3 py-2 text-popover-foreground shadow-xl">
-            <div class="flex items-center gap-1.5 text-xs font-semibold tracking-tight text-[#2DD4BF]">
+            <div class="flex items-center gap-1.5 text-xs font-semibold tracking-tight text-[#3B82F6]">
               <span aria-hidden="true">◎</span><span>{{ hoveredSensor.title }}</span>
             </div>
             <div class="mt-1 space-y-0.5 text-[11px] leading-relaxed text-muted-foreground">
@@ -2426,7 +2613,7 @@ const tzAbbrev = computed(() => {
             :aria-pressed="lightningEnabled"
             class="flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors sm:h-8 sm:gap-1.5 sm:px-2.5 sm:text-[11px]"
             :class="lightningEnabled ? 'border-primary bg-primary text-primary-foreground shadow-sm' : 'border-border/60 text-foreground/75 hover:bg-foreground/10'"
-            @click="lightningEnabled = !lightningEnabled"
+            @click="toggleLightningLayer()"
           >
             <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="currentColor" aria-hidden="true"><path d="M9.5 1 3 9h4l-1 6 7-9H9l.5-5z" /></svg>
             <span>Lightning</span>
@@ -2435,15 +2622,17 @@ const tzAbbrev = computed(() => {
         </HoverCardTrigger>
         <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
           <p class="text-xs font-medium">Lightning — live strikes</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Each mark is a lightning strike detected in roughly the last 3 minutes. The layer refreshes about every 5 minutes while it is switched on. Hover a mark for its time, current (kA) and polarity.</p>
+          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Dots are strikes from the last 3 minutes. Hover one for its time, kA and polarity.</p>
           <p class="mt-2 text-xs font-medium">Sensors</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">The rings are the BMKG lightning sensors: teal while online, grey while not. Hover one for its status and strike counts. Hovering a strike draws a line to each sensor that detected it.</p>
+          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Rings are BMKG sensors: blue when online, dark blue when offline. Hover one for its status.</p>
         </HoverCardContent>
       </HoverCardRoot>
 
-      <!-- Sound cue toggle, next to the lightning one. Off by default: the
-           synthesized zap only plays once the user turns it on. Hidden with
-           the layer it belongs to (the rule lives in soundButtonVisible). -->
+      <!-- Sound cue toggle, next to the lightning one. The synthesized zap
+           only plays once the user turns it on — except that switching the
+           lightning layer on switches the sound on too (toggleLightningLayer).
+           Hidden with the layer it belongs to (the rule lives in
+           soundButtonVisible). -->
       <HoverCardRoot v-if="soundButtonVisible(lightningEnabled)" :open-delay="200" :close-delay="120">
         <HoverCardTrigger as-child>
           <button
@@ -2460,7 +2649,7 @@ const tzAbbrev = computed(() => {
         </HoverCardTrigger>
         <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
           <p class="text-xs font-medium">Lightning sound</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">A short synthesized zap when new strikes arrive, at most 3 per second. Silent in a background tab, and only while the lightning layer is on. Off by default.</p>
+          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">A short zap on new strikes, up to 3 a second. Silent in background tabs.</p>
         </HoverCardContent>
       </HoverCardRoot>
 
@@ -2478,6 +2667,8 @@ const tzAbbrev = computed(() => {
         :max="Math.max(0, totalFrames - 1)"
         :value="frameIdx"
         :class="['radar-scrubber-pill order-last min-w-0 grow basis-full sm:order-none sm:basis-0', isSafari ? 'thumb-pill' : '']"
+        @pointerenter="hold()"
+        @pointermove="hold()"
         @input="handleSeek"
       >
       <span class="hidden w-16 shrink-0 text-right text-[11px] tabular-nums text-foreground/60 sm:inline">{{ playheadLabel }} / {{ totalFrames }}</span>
@@ -2489,23 +2680,28 @@ const tzAbbrev = computed(() => {
          Every dismiss path (Escape, backdrop, ×, Dismiss) runs
          dismissVcut(), which also clears the drawn line and endpoints. -->
     <Dialog :open="vcutDialogOpen" @update:open="onVcutDialogOpenChange">
-      <DialogContent class="max-w-3xl">
+      <!-- No auto-focus on open: the radar picker is the first focusable control
+           here, and focusing it would open its list every time a cut finishes. -->
+      <DialogContent class="max-w-3xl" @open-auto-focus="(e: Event) => e.preventDefault()">
         <DialogHeader class="pr-6">
           <DialogTitle class="text-base leading-snug">
             Vertical cross-section
             <template v-if="vcutResult"> · {{ vcutResult.station }} · {{ new Date(vcutResult.datetime_utc).toLocaleString() }}</template>
           </DialogTitle>
           <DialogDescription>Reflectivity in dBZ along the drawn line.</DialogDescription>
-          <div v-if="vcutResult" class="mt-1 flex items-center gap-1.5">
+          <p v-if="vcutStart && vcutEnd" class="font-mono text-[11px] text-muted-foreground">
+            Start {{ formatCoord(vcutStart[1], vcutStart[0]) }} → End {{ formatCoord(vcutEnd[1], vcutEnd[0]) }}
+          </p>
+          <!-- Radar selector, shown from the start like the Rain Perception
+               panel: loading, error and result all show it, and picking a
+               radar re-runs the cut for that radar. -->
+          <div v-if="stations.length" class="mt-1 flex items-center gap-1.5">
             <span class="text-[11px] text-muted-foreground">Radar:</span>
-            <!-- Station selector for the cut line, using the project's
-                 shadcn-vue / reka-ui RadarStationPicker (same as the
-                 Rain Perception panel). null = auto-pick nearest. -->
             <RadarStationPicker
               :stations="stations"
               :anchor="vcutAnchor"
-              :model-value="vcutResult.station"
-              @update:model-value="(id: string | null) => { const next = id ?? vcutResult?.station; if (next) setVcutStation(next) }"
+              :model-value="vcutPickedStationId"
+              @update:model-value="(id: string | null) => { if (id) setVcutStation(id) }"
             />
           </div>
         </DialogHeader>
@@ -2725,11 +2921,11 @@ const tzAbbrev = computed(() => {
         :data-station-badge="s.id"
       >
         <div class="relative h-full w-full">
-          <!-- Loading state: a dashed outline shows the extent of the frame
-               that is still being fetched. It disappears once the frame is
-               decoded, leaving just the dot. -->
+          <!-- Coverage outline: the extent of the radar's footprint. It shows while
+               the frame is still being fetched, and also while the station is
+               hovered on the map or selected in the station picker. -->
           <div
-            v-if="!stationStatus[s.id]?.ready && !stationStatus[s.id]?.noData"
+            v-if="(!stationStatus[s.id]?.ready && !stationStatus[s.id]?.noData) || hoveredId === s.id || selectedStationId === s.id"
             class="absolute inset-0 rounded-full border border-dashed border-foreground/30"
           />
           <!-- Hit area for hover. It is taller than the dot so the pointer can

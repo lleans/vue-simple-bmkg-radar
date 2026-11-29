@@ -311,10 +311,10 @@ describe('sensorDisplay — hover card rows', () => {
 })
 
 describe('sensor colours', () => {
-  it('is teal when online and grey when offline', () => {
-    expect(SENSOR_ONLINE_COLOR).toBe('#2DD4BF')
-    expect(SENSOR_OFFLINE_COLOR).toBe('#9CA3AF')
-    expect(sensorColor({ online: true })).toBe('#2DD4BF')
-    expect(sensorColor({ online: false })).toBe('#9CA3AF')
+  it('is blue when online and dark blue when offline', () => {
+    expect(SENSOR_ONLINE_COLOR).toBe('#3B82F6')
+    expect(SENSOR_OFFLINE_COLOR).toBe('#1E3A8A')
+    expect(sensorColor({ online: true })).toBe('#3B82F6')
+    expect(sensorColor({ online: false })).toBe('#1E3A8A')
   })
 })

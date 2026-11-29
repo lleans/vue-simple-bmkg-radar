@@ -108,6 +108,9 @@ export const useLightning = () => {
   // Counters for the last merge (window drops, REST matches, duplicates).
   // No UI reads these; they exist so the merge can be inspected and reported.
   const mergeStats = useState<MergeStats | null>('lightning:mergeStats', () => null)
+  // When the last REST fetch started (ms since epoch), or null before any. The
+  // tab-return check reads it to refresh REST only when it is 5 minutes old.
+  const lastRestAt = useState<number | null>('lightning:lastRestAt', () => null)
 
   function liveState(): LiveSocketState {
     return { connected, hasData, failures }
@@ -130,6 +133,7 @@ export const useLightning = () => {
   async function fetchLightning() {
     if (!enabled.value) return
     loading.value = true
+    lastRestAt.value = Date.now()
     try {
       const res = await $fetch<LightningEnvelope>(`${base}/api/lightning`)
       // The layer may have been switched off while the request was in flight.
@@ -311,6 +315,7 @@ export const useLightning = () => {
     loading,
     restError,
     mergeStats,
+    lastRestAt,
     fetchLightning,
     startAutoRefresh,
     stopAutoRefresh,
