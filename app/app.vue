@@ -20,6 +20,23 @@ const { product: currentProduct } = useRadarApi()
           <RadarScrollStage>
             <RadarMap />
           </RadarScrollStage>
+          <!--
+            The map only exists in the browser, so this is what the static HTML
+            (and a crawler that does not run JavaScript) contains in its place.
+            It is also a stand-in while the map loads, so the About section does
+            not start at the top of the screen and then jump down.
+          -->
+          <template #fallback>
+            <section
+              aria-label="Live weather radar map of Indonesia"
+              class="flex h-dvh items-center justify-center px-6 text-center"
+            >
+              <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
+                Loading the live BMKG weather radar map of Indonesia. The map needs
+                JavaScript; the guide below works without it.
+              </p>
+            </section>
+          </template>
         </ClientOnly>
         <RadarAboutSection :product="currentProduct" />
       </NuxtLayout>

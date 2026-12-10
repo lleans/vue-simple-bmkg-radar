@@ -1,24 +1,61 @@
 import tailwindcss from '@tailwindcss/vite'
+import {
+  OG_IMAGE_ALT,
+  OG_IMAGE_URL,
+  SITE_DESCRIPTION,
+  SITE_NAME,
+  SITE_TITLE,
+  SITE_URL,
+  jsonLdScript,
+} from './app/lib/seo'
 
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
   app: {
     head: {
-      title: 'BMKG Radar Viewer — Live Weather Radar Indonesia',
+      title: SITE_TITLE,
       htmlAttrs: {
-        lang: 'id',
+        lang: 'en',
       },
       meta: [
         { charset: 'utf-8' },
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },
-        { name: 'description', content: 'Live weather radar viewer for BMKG SI-DARMA Indonesia radar stations with real-time reflectivity, station coverage, and nowcast frames.' },
+        { name: 'description', content: SITE_DESCRIPTION },
         { name: 'theme-color', content: '#020617' },
+        // Lets Google show full-size image previews and long snippets.
+        { name: 'robots', content: 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1' },
+        { name: 'application-name', content: SITE_NAME },
+        // Open Graph: link previews in chat apps, social networks and AI tools.
+        { property: 'og:type', content: 'website' },
+        { property: 'og:site_name', content: SITE_NAME },
+        { property: 'og:title', content: SITE_TITLE },
+        { property: 'og:description', content: SITE_DESCRIPTION },
+        { property: 'og:url', content: `${SITE_URL}/` },
+        { property: 'og:locale', content: 'en_US' },
+        { property: 'og:image', content: OG_IMAGE_URL },
+        { property: 'og:image:type', content: 'image/png' },
+        { property: 'og:image:width', content: '1200' },
+        { property: 'og:image:height', content: '630' },
+        { property: 'og:image:alt', content: OG_IMAGE_ALT },
+        { name: 'twitter:card', content: 'summary_large_image' },
+        { name: 'twitter:title', content: SITE_TITLE },
+        { name: 'twitter:description', content: SITE_DESCRIPTION },
+        { name: 'twitter:image', content: OG_IMAGE_URL },
+        { name: 'twitter:image:alt', content: OG_IMAGE_ALT },
       ],
       link: [
+        // One canonical address, so the *.pages.dev copy of the site is not
+        // indexed as a duplicate.
+        { rel: 'canonical', href: `${SITE_URL}/` },
         { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
         { rel: 'icon', type: 'image/x-icon', href: '/favicon.ico' },
         { rel: 'apple-touch-icon', sizes: '180x180', href: '/apple-touch-icon.png' },
+        { rel: 'manifest', href: '/manifest.webmanifest' },
+      ],
+      script: [
+        // Structured data (WebSite, WebApplication, Dataset, FAQPage).
+        { type: 'application/ld+json', innerHTML: jsonLdScript(), tagPriority: 'low' },
       ],
     },
   },

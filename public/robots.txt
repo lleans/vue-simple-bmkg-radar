@@ -1,2 +1,7 @@
-User-Agent: *
-Disallow:
+# Everything is public and meant to be found, including by AI search and
+# answer engines (GPTBot, ClaudeBot, PerplexityBot, Google-Extended, ...).
+# The wildcard group below applies to all of them.
+User-agent: *
+Allow: /
+
+Sitemap: https://darma-radar.lleans.dev/sitemap.xml

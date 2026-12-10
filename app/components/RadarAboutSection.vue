@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { RADAR_INTENSITY_BANDS, RADAR_PRODUCTS, bandsFor } from '~/composables/radarProducts'
+import { FAQ } from '~/lib/seo'
 
 const props = defineProps<{ product: string }>()
 
@@ -79,6 +80,8 @@ const groupNames = computed(() => {
         <div class="relative overflow-hidden rounded-2xl border border-border/60 bg-muted/30">
           <img
             :src="EXAMPLE_FRAME_LIGHT"
+            width="900"
+            height="900"
             alt="A close-up of the radar map over East Java: one station's circular reflectivity frame in blue and green over the real basemap, with its 240 km coverage circle marked."
             class="block w-full dark:hidden"
             loading="lazy"
@@ -86,6 +89,8 @@ const groupNames = computed(() => {
           >
           <img
             :src="EXAMPLE_FRAME_DARK"
+            width="900"
+            height="900"
             alt=""
             aria-hidden="true"
             class="hidden w-full dark:block"
@@ -94,9 +99,9 @@ const groupNames = computed(() => {
           >
         </div>
         <div>
-          <h3 class="text-lg font-semibold tracking-tight text-foreground">
+          <h2 class="text-lg font-semibold tracking-tight text-foreground">
             What one station looks like
-          </h3>
+          </h2>
           <p class="mt-2 text-sm leading-relaxed text-muted-foreground">
             Each circle is a single radar. The dashed ring marks the edge of its coverage —
             about 240 km from the mast at the centre. Everything inside that ring is what
@@ -117,9 +122,9 @@ const groupNames = computed(() => {
 
       <!-- How a frame is found -->
       <div class="mt-16">
-        <h3 class="text-xl font-semibold tracking-tight text-foreground">
+        <h2 class="text-xl font-semibold tracking-tight text-foreground">
           How each frame is found
-        </h3>
+        </h2>
         <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted-foreground">
           Nothing is drawn from guesswork. Every pixel on screen comes from a file the
           upstream service already published.
@@ -139,9 +144,9 @@ const groupNames = computed(() => {
             <div class="flex size-7 items-center justify-center rounded-full bg-foreground/10 font-mono text-xs font-semibold text-foreground">
               {{ i + 1 }}
             </div>
-            <h4 class="mt-3 text-sm font-semibold text-foreground">
+            <h3 class="mt-3 text-sm font-semibold text-foreground">
               {{ step.t }}
-            </h4>
+            </h3>
             <p class="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
               {{ step.d }}
             </p>
@@ -154,6 +159,8 @@ const groupNames = computed(() => {
             <div class="aspect-[4/3] overflow-hidden bg-muted/40">
               <img
                 src="/images/radar-tower-station.jpeg"
+            width="495"
+            height="619"
                 alt="BMKG weather radar station tower with protective radome"
                 class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                 loading="lazy"
@@ -170,6 +177,8 @@ const groupNames = computed(() => {
             <div class="aspect-[4/3] overflow-hidden bg-muted/40">
               <img
                 src="/images/radar-dish-scanning.jpeg"
+            width="516"
+            height="387"
                 alt="Doppler dual-dish radar antenna mechanism scanning the sky"
                 class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                 loading="lazy"
@@ -186,6 +195,8 @@ const groupNames = computed(() => {
             <div class="aspect-[4/3] overflow-hidden bg-muted/40">
               <img
                 src="/images/radar-mcrc-mobile.webp"
+            width="1200"
+            height="2133"
                 alt="MCRC Mobil Cuaca Respon Cepat - BMKG mobile weather radar truck"
                 class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                 loading="lazy"
@@ -203,9 +214,9 @@ const groupNames = computed(() => {
       <!-- Reading the colours -->
       <div class="mt-16 grid gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
         <div>
-          <h3 class="text-xl font-semibold tracking-tight text-foreground">
+          <h2 class="text-xl font-semibold tracking-tight text-foreground">
             Reading the colours
-          </h3>
+          </h2>
           <p class="mt-2 text-sm leading-relaxed text-muted-foreground">
             The scale runs from 5 to 75 dBZ. The higher the value, the heavier the rain.
             These are the official BMKG intensity classes, shown with the exact colours used
@@ -264,9 +275,9 @@ const groupNames = computed(() => {
 
       <!-- Products -->
       <div class="mt-16">
-        <h3 class="text-xl font-semibold tracking-tight text-foreground">
+        <h2 class="text-xl font-semibold tracking-tight text-foreground">
           The products
-        </h3>
+        </h2>
         <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted-foreground">
           The same radar data can be presented in different ways. Pick one from the
           <span class="font-mono text-foreground">Product</span> menu at the bottom of the map.
@@ -279,9 +290,9 @@ const groupNames = computed(() => {
             :key="g.label"
             class="rounded-2xl border border-border/60 bg-card/60 p-5"
           >
-            <h4 class="text-sm font-semibold text-foreground">
+            <h3 class="text-sm font-semibold text-foreground">
               {{ g.label }}
-            </h4>
+            </h3>
             <p class="mt-1 text-[13px] leading-relaxed text-muted-foreground">
               {{ groupNames[g.items[0]!.group] }}
             </p>
@@ -307,9 +318,9 @@ const groupNames = computed(() => {
 
       <!-- Using the map -->
       <div class="mt-16">
-        <h3 class="text-xl font-semibold tracking-tight text-foreground">
+        <h2 class="text-xl font-semibold tracking-tight text-foreground">
           Using the map
-        </h3>
+        </h2>
         <div class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div
             v-for="tip in [
@@ -321,11 +332,32 @@ const groupNames = computed(() => {
             :key="tip.t"
             class="rounded-2xl border border-border/60 bg-card/60 p-5"
           >
-            <h4 class="text-sm font-semibold text-foreground">
+            <h3 class="text-sm font-semibold text-foreground">
               {{ tip.t }}
-            </h4>
+            </h3>
             <p class="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
               {{ tip.d }}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- FAQ. Same data as the FAQPage JSON-LD in the page head (~/lib/seo). -->
+      <div class="mt-16">
+        <h2 class="text-xl font-semibold tracking-tight text-foreground">
+          Frequently asked questions
+        </h2>
+        <div class="mt-6 grid gap-4 md:grid-cols-2">
+          <div
+            v-for="item in FAQ"
+            :key="item.q"
+            class="rounded-2xl border border-border/60 bg-card/60 p-5"
+          >
+            <h3 class="text-sm font-semibold text-foreground">
+              {{ item.q }}
+            </h3>
+            <p class="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
+              {{ item.a }}
             </p>
           </div>
         </div>
@@ -337,6 +369,8 @@ const groupNames = computed(() => {
           <!-- Light theme: dark logo -->
           <img
             src="/images/bmkg-logo-dark.png"
+            width="242"
+            height="300"
             alt="BMKG - Badan Meteorologi, Klimatologi, dan Geofisika"
             class="h-12 w-auto object-contain opacity-70 transition-opacity hover:opacity-100 dark:hidden"
             loading="lazy"
@@ -345,6 +379,8 @@ const groupNames = computed(() => {
           <!-- Dark theme: white logo -->
           <img
             src="/images/bmkg-logo-white.png"
+            width="242"
+            height="300"
             alt="BMKG - Badan Meteorologi, Klimatologi, dan Geofisika"
             class="hidden h-12 w-auto object-contain opacity-70 transition-opacity hover:opacity-100 dark:block"
             loading="lazy"
