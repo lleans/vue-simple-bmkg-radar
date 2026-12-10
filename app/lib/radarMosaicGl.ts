@@ -11,12 +11,16 @@
 //   - The shader loops over the stations (uniforms for centre, radius, strength
 //     and layer), takes the strongest echo per pixel and writes
 //     premultiplied colour.
-//   - Alpha and colour come from separate weightings of the same four taps
-//     (echoEdgeSample in radarMosaic.ts). Alpha is the bilinear average of echo
-//     presence through a narrow smoothstep (ECHO_EDGE_BAND), so the edge is
-//     sharp and follows the bilinear contour. The colour is the index
-//     averaged over the echo taps only, rounded to a palette entry, so no-echo
-//     never pulls a colour toward zero and colours are never blended.
+//   - Alpha and colour come from separate weightings of the same taps. Alpha
+//     is the average of echo presence through a narrow smoothstep, so the edge
+//     is sharp. The colour is the index averaged over the echo taps only,
+//     rounded to a palette entry, so no-echo never pulls a colour toward zero
+//     and colours are never blended.
+//   - Two tap patterns, picked once per page load (MOSAIC_SMOOTH_CONTOURS):
+//     smooth (default) weights a 4x4 footprint with a cubic B-spline
+//     (smoothEchoSample), so contours are curves, not texel-long steps;
+//     bilinear weights the 2x2 footprint (echoEdgeSample), at about half the
+//     GPU time on a large canvas.
 //
 // The per-pixel rule is documented in radarMosaic.ts; mosaicPixel there is the
 // CPU reference for the shader below.
@@ -29,6 +33,9 @@
 import {
   MOSAIC_ALPHA,
   ECHO_EDGE_BAND,
+  SMOOTH_EDGE_THRESHOLD,
+  SMOOTH_EDGE_BAND,
+  smoothContoursEnabled,
   MOSAIC_MAX_STATIONS,
   buildPaletteLut,
   createColourIndexer,
@@ -79,6 +86,7 @@ uniform int u_has_annos;           // 1 if current product has annotations, 0 if
 uniform vec2 u_size;               // canvas size, device px
 uniform float u_alpha;             // layer opacity
 uniform int u_count;               // stations in use
+uniform int u_smooth;              // 1: cubic B-spline contours, 0: bilinear
 uniform vec4 u_disc[MAX_STATIONS]; // cx, cy (y down), radius, strength
 uniform int u_layer[MAX_STATIONS]; // texture layer of each station's frame
 
@@ -87,6 +95,14 @@ out vec4 o_color;
 // Palette index (0..255) of one texel of one layer.
 float tap(ivec2 t, int layer) {
   return texelFetch(u_frames, ivec3(t, layer), 0).r * 255.0;
+}
+
+// Cubic B-spline weights for the taps at -1, 0, +1, +2 (bsplineWeights in radarMosaic.ts).
+vec4 bsw(float t) {
+  float t2 = t * t;
+  float t3 = t2 * t;
+  float u = 1.0 - t;
+  return vec4(u * u * u, 3.0 * t3 - 6.0 * t2 + 4.0, -3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0, t3) / 6.0;
 }
 
 void main() {
@@ -129,24 +145,46 @@ void main() {
     vec2 st = uv * vec2(edgeMax + 1) - 0.5;
     vec2 base = floor(st);
     vec2 f = st - base;
-    ivec2 p0 = clamp(ivec2(base), ivec2(0), edgeMax);
-    ivec2 p1 = clamp(ivec2(base) + 1, ivec2(0), edgeMax);
-    vec4 taps = vec4(
-      tap(p0, layer),
-      tap(ivec2(p1.x, p0.y), layer),
-      tap(ivec2(p0.x, p1.y), layer),
-      tap(p1, layer)
-    );
-    vec4 bw = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-    // Echo presence per tap (index 0 = no echo), and each tap's weight among echo taps.
-    vec4 ew = bw * step(vec4(0.5), taps);
-    // Presence: bilinear average of the echo mask. Alpha is a narrow smoothstep
-    // around 0.5 (ECHO_EDGE_BAND in radarMosaic.ts), so the edge is sharp.
-    float presence = dot(ew, vec4(1.0));
-    float edgeAlpha = smoothstep(0.5 - ${ECHO_EDGE_BAND.toFixed(4)}, 0.5 + ${ECHO_EDGE_BAND.toFixed(4)}, presence);
-    if (edgeAlpha <= 0.0) continue;
-    // Colour: the index averaged over the echo taps only, rounded to a palette entry.
-    float echoIdx = dot(ew, taps) / presence;
+    float edgeAlpha;
+    float echoIdx;
+    if (u_smooth == 1) {
+      // 4x4 footprint, cubic B-spline (smoothEchoSample in radarMosaic.ts).
+      vec4 wx = bsw(f.x);
+      vec4 wy = bsw(f.y);
+      float presence = 0.0;
+      float weighted = 0.0;
+      for (int jy = 0; jy < 4; jy++) {
+        for (int ix = 0; ix < 4; ix++) {
+          ivec2 q = clamp(ivec2(base) + ivec2(ix - 1, jy - 1), ivec2(0), edgeMax);
+          float tv = tap(q, layer);
+          float tw = wx[ix] * wy[jy] * step(0.5, tv);
+          presence += tw;
+          weighted += tw * tv;
+        }
+      }
+      edgeAlpha = smoothstep(${SMOOTH_EDGE_THRESHOLD.toFixed(4)} - ${SMOOTH_EDGE_BAND.toFixed(4)}, ${SMOOTH_EDGE_THRESHOLD.toFixed(4)} + ${SMOOTH_EDGE_BAND.toFixed(4)}, presence);
+      if (edgeAlpha <= 0.0) continue;
+      echoIdx = weighted / presence;
+    } else {
+      ivec2 p0 = clamp(ivec2(base), ivec2(0), edgeMax);
+      ivec2 p1 = clamp(ivec2(base) + 1, ivec2(0), edgeMax);
+      vec4 taps = vec4(
+        tap(p0, layer),
+        tap(ivec2(p1.x, p0.y), layer),
+        tap(ivec2(p0.x, p1.y), layer),
+        tap(p1, layer)
+      );
+      vec4 bw = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+      // Echo presence per tap (index 0 = no echo), and each tap's weight among echo taps.
+      vec4 ew = bw * step(vec4(0.5), taps);
+      // Presence: bilinear average of the echo mask. Alpha is a narrow smoothstep
+      // around 0.5 (ECHO_EDGE_BAND in radarMosaic.ts), so the edge is sharp.
+      float presence = dot(ew, vec4(1.0));
+      edgeAlpha = smoothstep(0.5 - ${ECHO_EDGE_BAND.toFixed(4)}, 0.5 + ${ECHO_EDGE_BAND.toFixed(4)}, presence);
+      if (edgeAlpha <= 0.0) continue;
+      // Colour: the index averaged over the echo taps only, rounded to a palette entry.
+      echoIdx = dot(ew, taps) / presence;
+    }
     int v = int(floor(echoIdx + 0.5));
     if (v == 0) continue;
 
@@ -220,6 +258,7 @@ export class RadarMosaicGl {
     size: WebGLUniformLocation | null
     alpha: WebGLUniformLocation | null
     count: WebGLUniformLocation | null
+    smooth: WebGLUniformLocation | null
     disc: WebGLUniformLocation | null
     layer: WebGLUniformLocation | null
   } | null = null
@@ -234,6 +273,8 @@ export class RadarMosaicGl {
   private scratch: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D } | null = null
   private failed = new Set<string>()
   private disposed = false
+  /** Smoothed (B-spline) contours; see MOSAIC_SMOOTH_CONTOURS. Fixed per page load. */
+  private readonly smooth = smoothContoursEnabled(typeof location === 'undefined' ? '' : location.search)
 
   /** The context is lost right now; paint the fallback until it is restored. */
   private lost = false
@@ -373,6 +414,7 @@ export class RadarMosaicGl {
     gl.uniform2f(loc.size, w, h)
     gl.uniform1f(loc.alpha, MOSAIC_ALPHA)
     gl.uniform1i(loc.count, count)
+    gl.uniform1i(loc.smooth, this.smooth ? 1 : 0)
     gl.uniform4fv(loc.disc, disc)
     gl.uniform1iv(loc.layer, layer)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
@@ -437,6 +479,7 @@ export class RadarMosaicGl {
       size: gl.getUniformLocation(program, 'u_size'),
       alpha: gl.getUniformLocation(program, 'u_alpha'),
       count: gl.getUniformLocation(program, 'u_count'),
+      smooth: gl.getUniformLocation(program, 'u_smooth'),
       disc: gl.getUniformLocation(program, 'u_disc'),
       layer: gl.getUniformLocation(program, 'u_layer'),
     }
