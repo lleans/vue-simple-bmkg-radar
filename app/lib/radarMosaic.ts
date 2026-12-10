@@ -12,6 +12,24 @@
 // Max keeps overlapping echoes from diluting each other. Each station's weight
 // is a hard 1 inside its frame circle and 0 outside, so a station's rim is a
 // hard edge. The colour changes where two echoes' weighted strengths are equal.
+//
+// Non-echo annotations (HWIND wind barbs, SSA storm cell markers and labels):
+// Frames carrying annotations (productHasAnnotations) are split during upload:
+// echo pixels map to their palette index (R8), while non-echo annotation pixels
+// (near-black barbs, neutral text) map to index 0 and are kept in a premultiplied
+// RGBA texture. In the shader, the echo mosaic is computed using the pure max rule
+// (avoiding false echoes or magenta blends in overlap zones), and annotations are
+// composited on top with premultiplied source-over blending.
+//
+// Alpha compositing semantics:
+// - Non-echo annotations (wind barbs, text labels) are composited at alpha 1.0
+//   scaled by station weight (1.0 for active station, DIMMED_STRENGTH 0.55 for
+//   dimmed stations). This keeps barbs crisp and opaque black on active stations
+//   while correctly dimming background station barbs.
+// - Radar echoes are composited at MOSAIC_ALPHA (0.90) scaled by station weight
+//   and edge presence, matching the standard WebGL overlay opacity.
+// - Where annotations sit over echoes, source-over blending ensures echoes do
+//   not bleed through or erase annotations on active stations.
 
 /** Upper bound on stations per draw: the shader's uniform array length. */
 export const MOSAIC_MAX_STATIONS = 64
@@ -84,13 +102,17 @@ export interface MosaicSample {
   weight: number
   /** Echo presence at the pixel, 0..1 (echoEdgeSample alpha). Defaults to 1. */
   presence?: number
+  /** Premultiplied annotation colour [r, g, b, a] in 0..255 from this station's frame, if any. */
+  annotation?: readonly [number, number, number, number]
 }
 
 export interface MosaicPixel {
   /** Palette index to draw (0 = nothing). */
   index: number
-  /** Output alpha, 0..MOSAIC_ALPHA. */
+  /** Output alpha, 0..MOSAIC_ALPHA (or up to 1.0 if an annotation is present). */
   alpha: number
+  /** Composite annotation [r, g, b, a] in 0..1 (premultiplied rgb), if any annotation was sampled. */
+  annotation?: [number, number, number, number]
 }
 
 /** CPU reference for the shader's per-pixel rule. */
@@ -98,8 +120,32 @@ export function mosaicPixel(samples: readonly MosaicSample[]): MosaicPixel {
   let bestScore = 0
   let bestIndex = 0
   let maxWeight = 0
+
+  let annoR = 0
+  let annoG = 0
+  let annoB = 0
+  let annoA = 0
+  let hasAnno = false
+
   for (const s of samples) {
-    if (s.index <= 0 || !(s.weight > 0)) continue
+    if (!(s.weight > 0)) continue
+
+    if (s.annotation && s.annotation[3] > 0) {
+      hasAnno = true
+      const [sr, sg, sb, sa] = s.annotation
+      // s.annotation is premultiplied [r, g, b, a] in 0..255
+      const sampleA = (sa / 255) * s.weight
+      const sampleR = (sr / 255) * s.weight
+      const sampleG = (sg / 255) * s.weight
+      const sampleB = (sb / 255) * s.weight
+      const oneMinus = 1 - annoA
+      annoR += sampleR * oneMinus
+      annoG += sampleG * oneMinus
+      annoB += sampleB * oneMinus
+      annoA += sampleA * oneMinus
+    }
+
+    if (s.index <= 0) continue
     const alphaS = s.weight * (s.presence ?? 1)
     if (alphaS > maxWeight) maxWeight = alphaS
     const score = s.index * s.weight
@@ -108,8 +154,16 @@ export function mosaicPixel(samples: readonly MosaicSample[]): MosaicPixel {
       bestIndex = s.index
     }
   }
-  if (bestIndex === 0) return { index: 0, alpha: 0 }
-  return { index: bestIndex, alpha: maxWeight * MOSAIC_ALPHA }
+
+  const echoAlpha = maxWeight * MOSAIC_ALPHA
+  const totalAlpha = hasAnno ? annoA + echoAlpha * (1 - annoA) : echoAlpha
+
+  if (bestIndex === 0 && !hasAnno) return { index: 0, alpha: 0 }
+  return {
+    index: bestIndex,
+    alpha: totalAlpha,
+    ...(hasAnno ? { annotation: [annoR, annoG, annoB, annoA] } : {}),
+  }
 }
 
 /** Parse '#rrggbb' into [r, g, b]. Throws on anything else. */
@@ -121,18 +175,35 @@ export function parseHexColour(hex: string): [number, number, number] {
 }
 
 /**
- * The palette a product's frames are mapped onto, or null when the product
- * cannot go through the mosaic.
- *
- * CMAX+wind (HWIND) and CMAX+storm cells (SSA) draw black barbs, labels and
- * red markers on top of the reflectivity colours. Those are not echoes, and
- * nearest-colour mapping would turn them into green or red echo, so these
- * products stay on the Canvas2D overlay.
+ * The palette a product's frames are mapped onto, or null when the palette
+ * is empty or exceeds the maximum supported palette entries (255).
  */
-export function mosaicPaletteFor(code: string, colours: readonly string[]): readonly string[] | null {
-  if (code.includes('HWIND') || code.includes('SSA')) return null
+export function mosaicPaletteFor(colours: readonly string[]): readonly string[] | null {
   if (colours.length === 0 || colours.length > MAX_PALETTE_ENTRIES) return null
   return colours
+}
+
+/**
+ * True when the product carries non-echo visual annotations on its frames
+ * (wind barbs on HWIND products, storm cell markers and tracks on SSA).
+ */
+export function productHasAnnotations(code: string): boolean {
+  return code.includes('HWIND') || code.includes('SSA')
+}
+
+/**
+ * Test whether switching from old mode (palette, hasAnnotations) to new mode
+ * requires invalidating cached frame texture layers.
+ */
+export function shouldInvalidateLayers(
+  oldPalette: readonly string[] | null,
+  newPalette: readonly string[],
+  oldHasAnnotations: boolean,
+  newHasAnnotations: boolean,
+): boolean {
+  if (oldPalette !== newPalette) return true
+  if (oldHasAnnotations !== newHasAnnotations) return true
+  return false
 }
 
 /**
@@ -325,4 +396,107 @@ export function paletteIndicesFromRgba(rgba: Uint8ClampedArray | Uint8Array, ind
     out[p] = indexer(rgba[o]!, rgba[o + 1]!, rgba[o + 2]!)
   }
   return out
+}
+
+/**
+ * Upper luminance bound for near-black detection. Pixels whose maximum channel
+ * is below this are treated as black barbs or dark labels, never echo.
+ */
+export const ANNOTATION_BLACK_MAX = 65
+
+/**
+ * Chroma (max channel minus min channel) below which a colour is treated as
+ * neutral grey or white annotation rather than a saturated radar echo.
+ * All reflectivity palette colours have chroma >= 153.
+ */
+export const ANNOTATION_CHROMA_MIN = 35
+
+/**
+ * Test whether an RGB colour is an echo colour or an annotation (wind barbs,
+ * text labels). Saturated colours (chroma >= ANNOTATION_CHROMA_MIN) that are
+ * not dark (max >= ANNOTATION_BLACK_MAX) are echoes. Dark pixels (near-black barbs)
+ * and neutral grey/white pixels (labels) are annotations.
+ */
+export function isEchoPixel(r: number, g: number, b: number): boolean {
+  const max = Math.max(r, g, b)
+  if (max < ANNOTATION_BLACK_MAX) return false
+  const min = Math.min(r, g, b)
+  return max - min >= ANNOTATION_CHROMA_MIN
+}
+
+export type EchoClassifier = (r: number, g: number, b: number) => number
+
+/**
+ * Classifier for annotated products that returns the palette index (1..N) if
+ * the pixel is an echo, or 0 if it is an annotation (near-black barbs, neutral
+ * grey/white text labels). Saturated non-dark pixels map to their nearest
+ * palette entry. Caches results per RGB value up to MAX_CACHE entries.
+ */
+export function createEchoClassifier(colours: readonly string[]): EchoClassifier {
+  const indexer = createColourIndexer(colours)
+  const cache = new Map<number, number>()
+  const MAX_CACHE = 200_000
+
+  return (r, g, b) => {
+    const max = Math.max(r, g, b)
+    if (max < ANNOTATION_BLACK_MAX) return 0
+    const min = Math.min(r, g, b)
+    if (max - min < ANNOTATION_CHROMA_MIN) return 0
+
+    const key = (r << 16) | (g << 8) | b
+    const hit = cache.get(key)
+    if (hit !== undefined) return hit
+
+    const index = indexer(r, g, b)
+    if (cache.size >= MAX_CACHE) cache.clear()
+    cache.set(key, index)
+    return index
+  }
+}
+
+export interface FrameSplitResult {
+  /** R8 palette indices (1 byte per pixel; 0 = no echo or annotation). */
+  echoIndices: Uint8Array
+  /** Premultiplied RGBA pixels for annotations (0,0,0,0 where there is no annotation). */
+  annotationRgba: Uint8ClampedArray
+  /** True if this frame carries any non-echo annotation pixels. */
+  hasAnnotations: boolean
+}
+
+/**
+ * Split RGBA frame pixels into echo palette indices and premultiplied RGBA annotations.
+ * Pixels with alpha < ECHO_ALPHA_MIN are transparent (no echo, no annotation).
+ * Echo pixels become indices 1..N in echoIndices (annotation is 0,0,0,0).
+ * Annotation pixels (barbs, labels, markers) become index 0 in echoIndices,
+ * and keep their premultiplied RGBA in annotationRgba.
+ */
+export function splitFrameRgba(
+  rgba: Uint8ClampedArray | Uint8Array,
+  classifier: EchoClassifier,
+): FrameSplitResult {
+  const count = rgba.length >> 2
+  const echoIndices = new Uint8Array(count)
+  const annotationRgba = new Uint8ClampedArray(rgba.length)
+  let hasAnnotations = false
+
+  for (let p = 0, o = 0; p < count; p++, o += 4) {
+    const a = rgba[o + 3]!
+    if (a < ECHO_ALPHA_MIN) continue
+    const r = rgba[o]!
+    const g = rgba[o + 1]!
+    const b = rgba[o + 2]!
+    const index = classifier(r, g, b)
+    if (index > 0) {
+      echoIndices[p] = index
+    } else {
+      const sa = a / 255
+      annotationRgba[o] = Math.round(r * sa)
+      annotationRgba[o + 1] = Math.round(g * sa)
+      annotationRgba[o + 2] = Math.round(b * sa)
+      annotationRgba[o + 3] = a
+      hasAnnotations = true
+    }
+  }
+
+  return { echoIndices, annotationRgba, hasAnnotations }
 }

@@ -12,6 +12,11 @@ import {
   MOSAIC_ALPHA,
   buildPaletteLut,
   createColourIndexer,
+  createEchoClassifier,
+  isEchoPixel,
+  productHasAnnotations,
+  shouldInvalidateLayers,
+  splitFrameRgba,
   circleWeight,
   mosaicPaletteFor,
   mosaicPixel,
@@ -25,6 +30,12 @@ import {
 const REFLECTIVITY = [
   '#07fef6', '#0096ff', '#0002fe', '#01fe03', '#00c703',
   '#009902', '#fffe00', '#ffc801', '#ff7707', '#fb0103',
+]
+
+// The rain ramp from radarProducts.ts, containing white (#ffffff) at index 5.
+const RAIN = [
+  '#0000c7', '#0079ff', '#32c8ff', '#78ebff', '#ffffff', '#fff7c0',
+  '#ffe500', '#ff7300', '#ff3f00', '#c80000', '#960000', '#6e0000',
 ]
 
 describe('circleWeight', () => {
@@ -119,22 +130,54 @@ describe('mosaicPixel (CPU reference of the shader rule)', () => {
 })
 
 describe('mosaicPaletteFor', () => {
-  it('maps plain reflectivity and rain products onto their palette', () => {
-    expect(mosaicPaletteFor('CMAX', REFLECTIVITY)).toBe(REFLECTIVITY)
-    expect(mosaicPaletteFor('CAPPI010', REFLECTIVITY)).toBe(REFLECTIVITY)
-    expect(mosaicPaletteFor('STEPS', REFLECTIVITY)).toBe(REFLECTIVITY)
-  })
-
-  it('keeps HWIND and SSA products on the Canvas2D path (black barbs and markers are not echo)', () => {
-    expect(mosaicPaletteFor('CMAXHWIND', REFLECTIVITY)).toBeNull()
-    expect(mosaicPaletteFor('CAPPI005HWIND', REFLECTIVITY)).toBeNull()
-    expect(mosaicPaletteFor('CMAXSSA', REFLECTIVITY)).toBeNull()
+  it('accepts valid reflectivity and rain palettes', () => {
+    expect(mosaicPaletteFor(REFLECTIVITY)).toBe(REFLECTIVITY)
+    expect(mosaicPaletteFor(RAIN)).toBe(RAIN)
   })
 
   it('refuses an empty or oversized palette', () => {
-    expect(mosaicPaletteFor('CMAX', [])).toBeNull()
+    expect(mosaicPaletteFor([])).toBeNull()
     const huge = Array.from({ length: 256 }, () => '#000000')
-    expect(mosaicPaletteFor('CMAX', huge)).toBeNull()
+    expect(mosaicPaletteFor(huge)).toBeNull()
+  })
+})
+
+describe('productHasAnnotations', () => {
+  it('returns true for products carrying wind barbs or storm cell annotations', () => {
+    expect(productHasAnnotations('CMAXHWIND')).toBe(true)
+    expect(productHasAnnotations('CAPPI005HWIND')).toBe(true)
+    expect(productHasAnnotations('CAPPI010HWIND')).toBe(true)
+    expect(productHasAnnotations('CMAXSSA')).toBe(true)
+  })
+
+  it('returns false for plain reflectivity, cappi, rain, and forecast products', () => {
+    expect(productHasAnnotations('CMAX')).toBe(false)
+    expect(productHasAnnotations('CAPPI005')).toBe(false)
+    expect(productHasAnnotations('CAPPI010')).toBe(false)
+    expect(productHasAnnotations('SRI')).toBe(false)
+    expect(productHasAnnotations('PAC01H')).toBe(false)
+    expect(productHasAnnotations('PAC06H')).toBe(false)
+    expect(productHasAnnotations('PAC12H')).toBe(false)
+    expect(productHasAnnotations('PAC24H')).toBe(false)
+    expect(productHasAnnotations('STEPS')).toBe(false)
+    expect(productHasAnnotations('QPF')).toBe(false)
+  })
+})
+
+describe('shouldInvalidateLayers', () => {
+  it('returns true when palette changes', () => {
+    expect(shouldInvalidateLayers(REFLECTIVITY, RAIN, false, false)).toBe(true)
+    expect(shouldInvalidateLayers(null, REFLECTIVITY, false, false)).toBe(true)
+  })
+
+  it('returns true when annotation mode changes', () => {
+    expect(shouldInvalidateLayers(REFLECTIVITY, REFLECTIVITY, false, true)).toBe(true)
+    expect(shouldInvalidateLayers(REFLECTIVITY, REFLECTIVITY, true, false)).toBe(true)
+  })
+
+  it('returns false when both palette and annotation mode are unchanged', () => {
+    expect(shouldInvalidateLayers(REFLECTIVITY, REFLECTIVITY, false, false)).toBe(false)
+    expect(shouldInvalidateLayers(REFLECTIVITY, REFLECTIVITY, true, true)).toBe(false)
   })
 })
 
@@ -353,5 +396,197 @@ describe('echo edge alpha (sharp threshold on presence)', () => {
     expect(echoEdgeSample([9, 0, 0, 0], 0.9, 0).alpha).toBe(0)
     // Colour from echo taps only, whatever the alpha band is.
     expect(echoEdgeSample([4, 0, 8, 8], 0.5, 0.5).index).toBe(7)
+  })
+})
+
+describe('isEchoPixel and createEchoClassifier', () => {
+  const classifier = createEchoClassifier(REFLECTIVITY)
+  const rainIndexer = createColourIndexer(RAIN)
+
+  it('identifies exact palette colours as echo', () => {
+    REFLECTIVITY.forEach((hex, i) => {
+      const [r, g, b] = parseHexColour(hex)
+      expect(isEchoPixel(r, g, b)).toBe(true)
+      expect(classifier(r, g, b)).toBe(i + 1)
+    })
+  })
+
+  it('accepts lossy compression noise on echo colours', () => {
+    // Lossy red (201, 0, 2)
+    expect(isEchoPixel(201, 0, 2)).toBe(true)
+    expect(classifier(201, 0, 2)).toBe(10)
+    // Lossy blue (3, 147, 252)
+    expect(isEchoPixel(3, 147, 252)).toBe(true)
+    expect(classifier(3, 147, 252)).toBe(2)
+  })
+
+  it('treats blended echo-to-echo boundary pixels as echo, never as annotations', () => {
+    // Blended pixel between #0002fe (0, 2, 254) and #01fe03 (1, 254, 3):
+    // Midpoint around (0, 128, 128) has chroma 128 >= 35 and max 128 >= 65.
+    expect(isEchoPixel(0, 128, 128)).toBe(true)
+    const idx = classifier(0, 128, 128)
+    // Must map to nearest palette entry, NEVER 0 (annotation)
+    expect(idx).toBeGreaterThan(0)
+    expect(idx).toBe(createColourIndexer(REFLECTIVITY)(0, 128, 128))
+  })
+
+  it('rejects black and dark barbs as annotations', () => {
+    // Pure black barb
+    expect(isEchoPixel(0, 0, 0)).toBe(false)
+    expect(classifier(0, 0, 0)).toBe(0)
+    // Near-black barb stem/flags
+    expect(isEchoPixel(30, 30, 30)).toBe(false)
+    expect(classifier(30, 30, 30)).toBe(0)
+    expect(isEchoPixel(60, 60, 60)).toBe(false)
+    expect(classifier(60, 60, 60)).toBe(0)
+    // Anti-aliased barb edge (darkened pixel over echo)
+    expect(isEchoPixel(0, 50, 1)).toBe(false)
+    expect(classifier(0, 50, 1)).toBe(0)
+  })
+
+  it('rejects neutral grey and white labels as annotations for annotated products', () => {
+    // White text
+    expect(isEchoPixel(255, 255, 255)).toBe(false)
+    expect(classifier(255, 255, 255)).toBe(0)
+    // Mid-grey
+    expect(isEchoPixel(128, 128, 128)).toBe(false)
+    expect(classifier(128, 128, 128)).toBe(0)
+  })
+
+  it('classifies white as ECHO when annotations are off (rain palette)', () => {
+    // In rain products (SRI, PAC*, QPF), annotations are OFF and indexer is used directly.
+    // White #ffffff is palette index 5, and must be indexed as echo.
+    expect(rainIndexer(255, 255, 255)).toBe(5)
+  })
+
+  it('handles red marker as strongest echo (palette red #fb0103)', () => {
+    // Exact red echo #fb0103 is classified as echo index 10
+    expect(classifier(251, 1, 3)).toBe(10)
+    // Pure red marker (255, 0, 0) is closest to #fb0103 -> index 10 (rank max, wins overlap)
+    expect(classifier(255, 0, 0)).toBe(10)
+  })
+})
+
+describe('splitFrameRgba', () => {
+  const classifier = createEchoClassifier(REFLECTIVITY)
+  const red = parseHexColour('#fb0103')
+  const blue = parseHexColour('#0002fe')
+
+  it('separates echo pixels from annotations and clear air', () => {
+    const rgba = new Uint8ClampedArray([
+      // Pixel 0: Opaque red echo (#fb0103)
+      ...red, 255,
+      // Pixel 1: Black wind barb (0, 0, 0)
+      0, 0, 0, 255,
+      // Pixel 2: Blue echo (#0002fe)
+      ...blue, 255,
+      // Pixel 3: White label (255, 255, 255)
+      255, 255, 255, 255,
+      // Pixel 4: Anti-aliased dark edge (40, 40, 40)
+      40, 40, 40, 255,
+      // Pixel 5: Semi-transparent white label (premultiplied storage check)
+      255, 255, 255, 128,
+      // Pixel 6: Clear air / transparent
+      0, 0, 0, 0,
+      // Pixel 7: Near-transparent echo (alpha < 128)
+      ...red, 100,
+    ])
+
+    const { echoIndices, annotationRgba, hasAnnotations } = splitFrameRgba(rgba, classifier)
+
+    expect(hasAnnotations).toBe(true)
+
+    // Echo indices: only true echoes get index > 0
+    expect(echoIndices[0]).toBe(10) // red echo
+    expect(echoIndices[1]).toBe(0)  // black barb -> 0
+    expect(echoIndices[2]).toBe(3)  // blue echo
+    expect(echoIndices[3]).toBe(0)  // white label -> 0
+    expect(echoIndices[4]).toBe(0)  // dark edge -> 0
+    expect(echoIndices[5]).toBe(0)  // semi-transparent label -> 0
+    expect(echoIndices[6]).toBe(0)  // clear air -> 0
+    expect(echoIndices[7]).toBe(0)  // low alpha -> 0
+
+    // Annotation RGBA: non-echo annotations keep premultiplied RGBA
+    expect([...annotationRgba.slice(0, 4)]).toEqual([0, 0, 0, 0]) // echo has no annotation
+    expect([...annotationRgba.slice(4, 8)]).toEqual([0, 0, 0, 255]) // black barb kept
+    expect([...annotationRgba.slice(8, 12)]).toEqual([0, 0, 0, 0]) // blue echo has no annotation
+    expect([...annotationRgba.slice(12, 16)]).toEqual([255, 255, 255, 255]) // white label kept
+    expect([...annotationRgba.slice(16, 20)]).toEqual([40, 40, 40, 255]) // dark edge kept
+    // Semi-transparent white (255 * 128/255 = 128 premultiplied rgb, alpha 128)
+    expect([...annotationRgba.slice(20, 24)]).toEqual([128, 128, 128, 128])
+    expect([...annotationRgba.slice(24, 28)]).toEqual([0, 0, 0, 0]) // clear air
+    expect([...annotationRgba.slice(28, 32)]).toEqual([0, 0, 0, 0]) // low alpha
+  })
+
+  it('reports hasAnnotations false when frame has only echo and clear air', () => {
+    const rgba = new Uint8ClampedArray([
+      ...red, 255,
+      ...blue, 255,
+      0, 0, 0, 0,
+    ])
+    const { hasAnnotations } = splitFrameRgba(rgba, classifier)
+    expect(hasAnnotations).toBe(false)
+  })
+})
+
+describe('mosaicPixel overlap and annotation rules', () => {
+  it('overlap of blue over red gives red (palette-rank max), not magenta', () => {
+    // Station A: blue echo (index 3, weight 1.0)
+    // Station B: red echo (index 10, weight 1.0)
+    const out = mosaicPixel([
+      { index: 3, weight: 1.0 },
+      { index: 10, weight: 1.0 },
+    ])
+    expect(out.index).toBe(10) // red wins rank max
+    expect(out.alpha).toBeCloseTo(MOSAIC_ALPHA, 9) // 0.90
+  })
+
+  it('overlap alpha is 0.9, not 0.99 (no alpha stacking across overlapping stations)', () => {
+    const out = mosaicPixel([
+      { index: 5, weight: 1.0 },
+      { index: 6, weight: 1.0 },
+    ])
+    expect(out.alpha).toBeCloseTo(MOSAIC_ALPHA, 9) // exactly 0.9
+    expect(out.alpha).not.toBeCloseTo(0.99, 2)
+  })
+
+  it('barb pixel survives an overlapping echo', () => {
+    // Station A: black wind barb annotation [0, 0, 0, 255] with no echo (index 0)
+    // Station B: strong red echo (index 10, weight 1.0) with no annotation
+    const out = mosaicPixel([
+      { index: 0, weight: 1.0, annotation: [0, 0, 0, 255] },
+      { index: 10, weight: 1.0 },
+    ])
+    // Echo underneath is red (index 10)
+    expect(out.index).toBe(10)
+    // Output alpha is opaque (1.0) because the barb is opaque
+    expect(out.alpha).toBeCloseTo(1.0, 9)
+    // Composite annotation is present and has black barb
+    expect(out.annotation).toBeDefined()
+    expect(out.annotation![3]).toBeCloseTo(1.0, 9)
+    expect(out.annotation![0]).toBeCloseTo(0, 9)
+    expect(out.annotation![1]).toBeCloseTo(0, 9)
+    expect(out.annotation![2]).toBeCloseTo(0, 9)
+  })
+
+  it('composites multiple overlapping annotations source-over', () => {
+    // Station A: semi-transparent barb [0, 0, 0, 128]
+    // Station B: red marker [255, 0, 0, 255]
+    const out = mosaicPixel([
+      { index: 0, weight: 1.0, annotation: [0, 0, 0, 128] },
+      { index: 0, weight: 1.0, annotation: [255, 0, 0, 255] },
+    ])
+    expect(out.annotation).toBeDefined()
+    // First station's annotation takes precedence / blends over second
+    expect(out.alpha).toBeGreaterThan(0.5)
+  })
+
+  it('dims annotations when station is dimmed', () => {
+    const out = mosaicPixel([
+      { index: 0, weight: DIMMED_STRENGTH, annotation: [0, 0, 0, 255] },
+    ])
+    expect(out.annotation).toBeDefined()
+    expect(out.alpha).toBeCloseTo(DIMMED_STRENGTH, 6)
+    expect(out.annotation![3]).toBeCloseTo(DIMMED_STRENGTH, 6)
   })
 })
