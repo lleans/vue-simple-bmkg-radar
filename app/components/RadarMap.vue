@@ -64,7 +64,7 @@ import {
 import { createDebouncer, frameForVcut, pickVcutTime } from '~/lib/vcutTime'
 import { useRadarArchive } from '~/composables/useRadarArchive'
 import { RADAR_SCALES, radarProductInfo } from '~/composables/radarProducts'
-import { mosaicIndexEdge, mosaicPaletteFor } from '~/lib/radarMosaic'
+import { mosaicIndexEdge, mosaicPaletteFor, productHasAnnotations } from '~/lib/radarMosaic'
 import { useRadarTimeline } from '~/composables/useRadarTimeline'
 import { getCachedLocation, lookupUserLocation, inCoverage } from '~/composables/useUserLocation'
 import type { UserLocation } from '~/composables/useUserLocation'
@@ -2035,12 +2035,13 @@ const overlay = useRadarCanvasOverlay(
   id => imgSrc(id) ?? null,
   (url) => imageCache.get(url)?.bitmap ?? null,
   {
-    // Palette of the product's colour ramp, or null for products that keep
-    // the Canvas2D overlay (HWIND and SSA carry non-echo colours).
+    // Palette of the product's colour ramp. All 14 products are drawn through
+    // the mosaic; HWIND and SSA split non-echo annotations at frame upload.
     palette: () => {
       const info = radarProductInfo(product.value)
-      return mosaicPaletteFor(info.code, RADAR_SCALES[info.scale].colors)
+      return mosaicPaletteFor(RADAR_SCALES[info.scale].colors)
     },
+    hasAnnotations: () => productHasAnnotations(radarProductInfo(product.value).code),
     edge: () => mosaicIndexEdge(bitmapScaler.edge()),
   },
 )

@@ -57,9 +57,11 @@ export interface RadarOverlayStation {
 }
 
 export interface RadarOverlayMosaic {
-  // Palette the current product's frames are drawn with, or null to keep
-  // the product on the Canvas2D overlay (see mosaicPaletteFor).
+  // Palette the current product's frames are drawn with, or null when
+  // no mosaic is possible (falls back to Canvas2D overlay).
   palette: () => readonly string[] | null
+  // True if frames carry non-echo annotations (wind barbs, storm cells).
+  hasAnnotations?: () => boolean
   // Common backing edge, in pixels, that every frame layer is resampled to.
   edge: () => number
 }
@@ -139,6 +141,7 @@ export const useRadarCanvasOverlay = (
     const el = canvasRef.value
     const palette = mosaic.palette()
     if (!gl || !gl.usable || !el || !palette) return false
+    const hasAnnotations = mosaic.hasAnnotations ? mosaic.hasAnnotations() : false
     const discs: MosaicDisc[] = []
     for (const s of stations) {
       const url = resolveFrame(s.id)
@@ -155,7 +158,7 @@ export const useRadarCanvasOverlay = (
         strength: stationStrength(s.dimmed),
       })
     }
-    return gl.draw(discs, palette, mosaic.edge())
+    return gl.draw(discs, palette, mosaic.edge(), hasAnnotations)
   }
 
   function paint() {
@@ -179,6 +182,7 @@ export const useRadarCanvasOverlay = (
     const el = ctxEl!
     c.setTransform(dpr, 0, 0, dpr, 0, 0)
     c.clearRect(0, 0, el.width, el.height)
+    // Canvas2D fallback when WebGL2 is unavailable or context is lost.
     // 'lighten' takes max per channel per pixel where two stations overlap:
     // whichever station read the higher reflectivity at this point wins, which
     // matches CMAX semantics and avoids the additive brightening/wash-out that

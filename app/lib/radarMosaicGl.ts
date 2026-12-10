@@ -32,8 +32,13 @@ import {
   MOSAIC_MAX_STATIONS,
   buildPaletteLut,
   createColourIndexer,
+  createEchoClassifier,
   paletteIndicesFromRgba,
+  shouldInvalidateLayers,
+  splitFrameRgba,
   type ColourIndexer,
+  type EchoClassifier,
+  type FrameSplitResult,
 } from './radarMosaic'
 
 export interface MosaicDisc {
@@ -69,6 +74,8 @@ const int MAX_STATIONS = ${MOSAIC_MAX_STATIONS};
 
 uniform sampler2DArray u_frames;   // R8 palette indices, one layer per frame
 uniform sampler2D u_lut;           // 256x1 RGBA, texel k = colour of index k
+uniform sampler2DArray u_annos;    // RGBA8 annotations, one layer per frame
+uniform int u_has_annos;           // 1 if current product has annotations, 0 if echo-only
 uniform vec2 u_size;               // canvas size, device px
 uniform float u_alpha;             // layer opacity
 uniform int u_count;               // stations in use
@@ -88,6 +95,7 @@ void main() {
   float bestScore = 0.0;
   int bestIndex = 0;
   float maxWeight = 0.0;
+  vec4 annoAcc = vec4(0.0);
 
   for (int i = 0; i < MAX_STATIONS; i++) {
     if (i >= u_count) break;
@@ -103,6 +111,19 @@ void main() {
     // palette entry, so colours are never blended.
     vec2 uv = off / (2.0 * disc.z) + 0.5;
     int layer = u_layer[i];
+
+    // Annotations (HWIND wind barbs, SSA markers): premultiplied RGBA sampled linearly.
+    if (u_has_annos != 0) {
+      vec4 annoSample = texture(u_annos, vec3(uv, float(layer)));
+      if (annoSample.a > 0.0) {
+        float aA = annoSample.a * w;
+        vec3 aRgb = annoSample.rgb * w;
+        float oneMinus = 1.0 - annoAcc.a;
+        annoAcc.rgb += aRgb * oneMinus;
+        annoAcc.a += aA * oneMinus;
+      }
+    }
+
     // The four nearest texels and the bilinear fractions.
     ivec2 edgeMax = ivec2(textureSize(u_frames, 0).xy) - 1;
     vec2 st = uv * vec2(edgeMax + 1) - 0.5;
@@ -138,13 +159,34 @@ void main() {
     }
   }
 
-  if (bestIndex == 0) {
+  if (u_has_annos == 0) {
+    if (bestIndex == 0) {
+      o_color = vec4(0.0);
+      return;
+    }
+    vec3 rgb = texelFetch(u_lut, ivec2(bestIndex, 0), 0).rgb;
+    float a = maxWeight * u_alpha;
+    o_color = vec4(rgb * a, a); // premultiplied, as the canvas expects
+    return;
+  }
+
+  vec4 echoColor = vec4(0.0);
+  if (bestIndex > 0) {
+    vec3 rgb = texelFetch(u_lut, ivec2(bestIndex, 0), 0).rgb;
+    float a = maxWeight * u_alpha;
+    echoColor = vec4(rgb * a, a); // premultiplied, as the canvas expects
+  }
+
+  if (bestIndex == 0 && annoAcc.a <= 0.0) {
     o_color = vec4(0.0);
     return;
   }
-  vec3 rgb = texelFetch(u_lut, ivec2(bestIndex, 0), 0).rgb;
-  float a = maxWeight * u_alpha;
-  o_color = vec4(rgb * a, a); // premultiplied, as the canvas expects
+
+  float oneMinusAnno = 1.0 - annoAcc.a;
+  o_color = vec4(
+    annoAcc.rgb + echoColor.rgb * oneMinusAnno,
+    annoAcc.a + echoColor.a * oneMinusAnno
+  );
 }
 `
 
@@ -169,9 +211,12 @@ export class RadarMosaicGl {
   private vao: WebGLVertexArrayObject | null = null
   private frames: WebGLTexture | null = null
   private lut: WebGLTexture | null = null
+  private annos: WebGLTexture | null = null
   private loc: {
     frames: WebGLUniformLocation | null
     lut: WebGLUniformLocation | null
+    annos: WebGLUniformLocation | null
+    hasAnnos: WebGLUniformLocation | null
     size: WebGLUniformLocation | null
     alpha: WebGLUniformLocation | null
     count: WebGLUniformLocation | null
@@ -183,7 +228,9 @@ export class RadarMosaicGl {
   private edge = 0
   private slotUrl: string[] = []
   private palette: readonly string[] | null = null
+  private hasAnnotations = false
   private indexer: ColourIndexer | null = null
+  private classifier: EchoClassifier | null = null
   private scratch: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D } | null = null
   private failed = new Set<string>()
   private disposed = false
@@ -235,7 +282,12 @@ export class RadarMosaicGl {
    * (context lost, a frame could not be read, or GL failed), and the caller
    * must then paint the Canvas2D fallback.
    */
-  draw(discs: readonly MosaicDisc[], palette: readonly string[], edge: number): boolean {
+  draw(
+    discs: readonly MosaicDisc[],
+    palette: readonly string[],
+    edge: number,
+    hasAnnotations: boolean = false,
+  ): boolean {
     if (!this.usable) return false
     const gl = this.gl
     const w = this.canvas.width
@@ -259,14 +311,25 @@ export class RadarMosaicGl {
 
     let current: string | null = null
     try {
-      if (palette !== this.palette) this.setPalette(palette)
+      if (shouldInvalidateLayers(this.palette, palette, this.hasAnnotations, hasAnnotations)) {
+        if (palette !== this.palette) this.setPalette(palette)
+        this.hasAnnotations = hasAnnotations
+        this.slotUrl = this.slotUrl.map(() => '')
+        this.edge = 0
+      }
       if (edge !== this.edge || urls.size > this.layers) this.allocate(edge, urls.size)
       for (const url of urls) {
         if (this.slotUrl.includes(url)) continue
         current = url
         const d = usable.find(x => x.url === url)!
-        const indices = this.indicesOf(d.bitmap, edge)
-        this.uploadLayer(this.freeSlot(urls), url, indices)
+        const slot = this.freeSlot(urls)
+        if (this.hasAnnotations) {
+          const { echoIndices, annotationRgba } = this.framePixelsOf(d.bitmap, edge)
+          this.uploadLayer(slot, url, echoIndices, annotationRgba)
+        } else {
+          const indices = this.indicesOf(d.bitmap, edge)
+          this.uploadLayerEchoOnly(slot, url, indices)
+        }
       }
       current = null
     } catch {
@@ -301,8 +364,12 @@ export class RadarMosaicGl {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.frames)
     gl.activeTexture(gl.TEXTURE1)
     gl.bindTexture(gl.TEXTURE_2D, this.lut)
+    gl.activeTexture(gl.TEXTURE2)
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.annos)
     gl.uniform1i(loc.frames, 0)
     gl.uniform1i(loc.lut, 1)
+    gl.uniform1i(loc.annos, 2)
+    gl.uniform1i(loc.hasAnnos, this.hasAnnotations ? 1 : 0)
     gl.uniform2f(loc.size, w, h)
     gl.uniform1f(loc.alpha, MOSAIC_ALPHA)
     gl.uniform1i(loc.count, count)
@@ -321,23 +388,26 @@ export class RadarMosaicGl {
     if (!gl.isContextLost()) {
       if (this.frames) gl.deleteTexture(this.frames)
       if (this.lut) gl.deleteTexture(this.lut)
+      if (this.annos) gl.deleteTexture(this.annos)
       if (this.program) gl.deleteProgram(this.program)
       if (this.vao) gl.deleteVertexArray(this.vao)
     }
-    this.frames = this.lut = this.program = this.vao = null
+    this.frames = this.lut = this.annos = this.program = this.vao = null
     this.scratch = null
   }
 
   /** Build the program, the lookup texture and the VAO. Used on create and on context restore. */
   private init(): boolean {
     const gl = this.gl
-    this.frames = this.lut = this.program = this.vao = null
+    this.frames = this.lut = this.annos = this.program = this.vao = null
     this.loc = null
     this.layers = 0
     this.edge = 0
     this.slotUrl = []
     this.palette = null
+    this.hasAnnotations = false
     this.indexer = null
+    this.classifier = null
     this.failed.clear()
 
     const vs = compile(gl, gl.VERTEX_SHADER, VERTEX_SHADER)
@@ -362,6 +432,8 @@ export class RadarMosaicGl {
     this.loc = {
       frames: gl.getUniformLocation(program, 'u_frames'),
       lut: gl.getUniformLocation(program, 'u_lut'),
+      annos: gl.getUniformLocation(program, 'u_annos'),
+      hasAnnos: gl.getUniformLocation(program, 'u_has_annos'),
       size: gl.getUniformLocation(program, 'u_size'),
       alpha: gl.getUniformLocation(program, 'u_alpha'),
       count: gl.getUniformLocation(program, 'u_count'),
@@ -389,6 +461,7 @@ export class RadarMosaicGl {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildPaletteLut(palette))
     this.palette = palette
     this.indexer = createColourIndexer(palette)
+    this.classifier = createEchoClassifier(palette)
     // Indices depend on the palette, so every layer is stale.
     this.slotUrl = this.slotUrl.map(() => '')
   }
@@ -410,6 +483,19 @@ export class RadarMosaicGl {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, edge, edge, depth)
     if (gl.getError() !== gl.NO_ERROR) throw new Error('radar mosaic: texture allocation failed')
+
+    if (this.annos) gl.deleteTexture(this.annos)
+    this.annos = gl.createTexture()
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.annos)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    // Non-annotated products allocate 1x1 dummy layers; annotated products allocate full edge x edge.
+    const annoEdge = this.hasAnnotations ? edge : 1
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, annoEdge, annoEdge, depth)
+    if (gl.getError() !== gl.NO_ERROR) throw new Error('radar mosaic: texture allocation failed')
+
     this.edge = edge
     this.layers = depth
     this.slotUrl = new Array<string>(depth).fill('')
@@ -424,7 +510,7 @@ export class RadarMosaicGl {
     return i
   }
 
-  private uploadLayer(slot: number, url: string, indices: Uint8Array): void {
+  private uploadLayerEchoOnly(slot: number, url: string, indices: Uint8Array): void {
     const gl = this.gl
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.frames)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
@@ -432,9 +518,21 @@ export class RadarMosaicGl {
     this.slotUrl[slot] = url
   }
 
+  private uploadLayer(slot: number, url: string, indices: Uint8Array, annotations: Uint8ClampedArray): void {
+    const gl = this.gl
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.frames)
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, slot, this.edge, this.edge, 1, gl.RED, gl.UNSIGNED_BYTE, indices)
+
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.annos)
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, slot, this.edge, this.edge, 1, gl.RGBA, gl.UNSIGNED_BYTE, annotations)
+    this.slotUrl[slot] = url
+  }
+
   /**
-   * The frame at `edge` x `edge` as palette indices. Reads pixels back, so it
-   * throws on a tainted source.
+   * The frame at `edge` x `edge` as palette indices (echo only, byte-for-byte old path).
+   * Reads pixels back, so it throws on a tainted source.
    */
   private indicesOf(source: CanvasImageSource, edge: number): Uint8Array {
     if (!this.indexer) throw new Error('radar mosaic: no palette')
@@ -454,6 +552,34 @@ export class RadarMosaicGl {
       ctx.drawImage(source, 0, 0, edge, edge)
       const data = ctx.getImageData(0, 0, edge, edge).data
       return paletteIndicesFromRgba(data, this.indexer)
+    } catch (err) {
+      this.scratch = null
+      throw err
+    }
+  }
+
+  /**
+   * The frame at `edge` x `edge` split into palette indices and annotations.
+   * Reads pixels back, so it throws on a tainted source.
+   */
+  private framePixelsOf(source: CanvasImageSource, edge: number): FrameSplitResult {
+    if (!this.classifier) throw new Error('radar mosaic: no palette')
+    if (!this.scratch) {
+      const canvas = document.createElement('canvas')
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      if (!ctx) throw new Error('radar mosaic: 2d context unavailable')
+      this.scratch = { canvas, ctx }
+    }
+    const { canvas, ctx } = this.scratch
+    try {
+      if (canvas.width !== edge) canvas.width = edge
+      if (canvas.height !== edge) canvas.height = edge
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
+      ctx.clearRect(0, 0, edge, edge)
+      ctx.drawImage(source, 0, 0, edge, edge)
+      const data = ctx.getImageData(0, 0, edge, edge).data
+      return splitFrameRgba(data, this.classifier)
     } catch (err) {
       // A tainted draw taints this canvas for good; start from a fresh one next time.
       this.scratch = null
