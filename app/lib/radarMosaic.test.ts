@@ -2,6 +2,13 @@ import { describe, it, expect } from 'vitest'
 import {
   bilinearIndex,
   mosaicIndexEdge,
+  MOSAIC_INDEX_EDGE,
+  bsplineWeights,
+  smoothEchoSample,
+  smoothEchoSampleAt,
+  SMOOTH_EDGE_THRESHOLD,
+  MOSAIC_SMOOTH_CONTOURS,
+  smoothContoursEnabled,
   echoEdgeAlpha,
   ECHO_EDGE_BAND,
   echoEdgeSample,
@@ -358,6 +365,12 @@ describe('mosaicIndexEdge', () => {
   it('returns a non-positive target unchanged', () => {
     expect(mosaicIndexEdge(0, 1024)).toBe(0)
   })
+
+  it('defaults to a 2048 cap, so close-zoom frames keep their detail', () => {
+    expect(MOSAIC_INDEX_EDGE).toBe(2048)
+    expect(mosaicIndexEdge(1500)).toBe(1500)
+    expect(mosaicIndexEdge(4084)).toBe(2048)
+  })
 })
 
 describe('echo edge alpha (sharp threshold on presence)', () => {
@@ -588,5 +601,107 @@ describe('mosaicPixel overlap and annotation rules', () => {
     expect(out.annotation).toBeDefined()
     expect(out.alpha).toBeCloseTo(DIMMED_STRENGTH, 6)
     expect(out.annotation![3]).toBeCloseTo(DIMMED_STRENGTH, 6)
+  })
+})
+
+describe('bsplineWeights', () => {
+  it('are non-negative and sum to 1 for any fraction', () => {
+    for (let t = 0; t <= 1; t += 0.05) {
+      const w = bsplineWeights(t)
+      expect(w.every(x => x >= 0)).toBe(true)
+      expect(w[0] + w[1] + w[2] + w[3]).toBeCloseTo(1, 12)
+    }
+  })
+
+  it('is the symmetric 1/6, 4/6, 1/6 kernel at t = 0', () => {
+    const w = bsplineWeights(0)
+    expect(w[0]).toBeCloseTo(1 / 6, 12)
+    expect(w[1]).toBeCloseTo(4 / 6, 12)
+    expect(w[2]).toBeCloseTo(1 / 6, 12)
+    expect(w[3]).toBeCloseTo(0, 12)
+  })
+})
+
+describe('smoothEchoSample (cubic B-spline over a 4x4 footprint)', () => {
+  const grid = (f: (x: number, y: number) => number) =>
+    Array.from({ length: 16 }, (_, k) => f(k % 4, Math.floor(k / 4)))
+
+  it('is clear air over an all-zero footprint', () => {
+    expect(smoothEchoSample(grid(() => 0), 0.5, 0.5)).toEqual({ alpha: 0, index: 0 })
+  })
+
+  it('keeps a uniform echo opaque and exactly its own colour', () => {
+    const s = smoothEchoSample(grid(() => 7), 0.3, 0.8)
+    expect(s.alpha).toBeCloseTo(1, 9)
+    expect(s.index).toBe(7)
+  })
+
+  it('never lets no-echo texels pull the colour toward zero at an edge', () => {
+    // left half clear, right half echo 5; sample near the edge, still inside the echo
+    const s = smoothEchoSample(grid(x => (x >= 2 ? 5 : 0)), 0.6, 0.5)
+    expect(s.alpha).toBeGreaterThan(0)
+    expect(s.index).toBe(5)
+  })
+
+  it('crosses from transparent to opaque across a straight edge, monotonically', () => {
+    const taps = grid(x => (x >= 2 ? 5 : 0))
+    let prev = -1
+    for (let fx = 0; fx <= 1; fx += 0.1) {
+      const a = smoothEchoSample(taps, fx, 0.5).alpha
+      expect(a).toBeGreaterThanOrEqual(prev - 1e-9)
+      prev = a
+    }
+    expect(smoothEchoSample(taps, 0, 0.5).alpha).toBeLessThan(0.5)
+    expect(smoothEchoSample(taps, 1, 0.5).alpha).toBeGreaterThan(0.5)
+  })
+
+  it('keeps a single isolated echo texel visible at its centre', () => {
+    // only texel (1,1) has echo; the sample point sits on its centre (fx = fy = 0)
+    const taps = grid((x, y) => (x === 1 && y === 1 ? 4 : 0))
+    const s = smoothEchoSample(taps, 0, 0)
+    expect(s.alpha).toBeGreaterThan(0.5)
+    expect(s.index).toBe(4)
+  })
+
+  it('moves the 0.5 contour by under a texel from the hard edge', () => {
+    expect(SMOOTH_EDGE_THRESHOLD).toBeLessThan(0.5)
+    expect(SMOOTH_EDGE_THRESHOLD).toBeGreaterThan(0.3)
+  })
+})
+
+describe('smoothEchoSampleAt', () => {
+  it('matches the 4x4 footprint around the texel the point falls in', () => {
+    const w = 6
+    const h = 6
+    const texel = (x: number, y: number) => (x >= 3 ? 8 : 0) + 0 * y
+    const s = smoothEchoSampleAt(texel, w, h, 0.9, 0.5)
+    expect(s.alpha).toBeGreaterThan(0.9)
+    expect(s.index).toBe(8)
+    expect(smoothEchoSampleAt(texel, w, h, 0.1, 0.5).alpha).toBe(0)
+  })
+
+  it('clamps at the texture edge instead of reading outside', () => {
+    const texel = () => 3
+    const s = smoothEchoSampleAt(texel, 4, 4, 0.0, 0.0)
+    expect(s.alpha).toBeCloseTo(1, 9)
+    expect(s.index).toBe(3)
+  })
+})
+
+describe('smoothContoursEnabled', () => {
+  it('ships with smoothed contours on', () => {
+    expect(MOSAIC_SMOOTH_CONTOURS).toBe(true)
+    expect(smoothContoursEnabled('')).toBe(true)
+  })
+
+  it('lets ?contours= override the default either way', () => {
+    expect(smoothContoursEnabled('?contours=bilinear')).toBe(false)
+    expect(smoothContoursEnabled('?x=1&contours=bilinear')).toBe(false)
+    expect(smoothContoursEnabled('?contours=smooth', false)).toBe(true)
+  })
+
+  it('ignores unknown values and uses the fallback', () => {
+    expect(smoothContoursEnabled('?contours=nope')).toBe(true)
+    expect(smoothContoursEnabled('?contours=nope', false)).toBe(false)
   })
 })

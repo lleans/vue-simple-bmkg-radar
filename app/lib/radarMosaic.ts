@@ -47,10 +47,15 @@ export const ECHO_ALPHA_MIN = 128
 
 /**
  * Edge, in pixels, of the palette-index texture each frame is resampled to.
- * A number caps it (linear filtering interpolates the index, so a smaller
- * texture keeps the look); null keeps the bitmap's own target edge.
+ * A number caps it; null keeps the bitmap's own target edge.
+ *
+ * The cap bounds the per-frame readback and palette-indexing cost. The target
+ * edge already follows the on-screen frame size and a total pixel budget
+ * (targetEdgeFor in RadarMap.vue), so the cap only bites at close zoom. It was
+ * 1024, which made one texel span ~8-10 screen pixels there and showed as
+ * stair-stepped echo edges; 2048 quarters that for 4 MB of R8 per layer.
  */
-export const MOSAIC_INDEX_EDGE: number | null = 1024
+export const MOSAIC_INDEX_EDGE: number | null = 2048
 
 /** The index texture edge to use: the bitmap's target edge, capped at `cap` when set. */
 export function mosaicIndexEdge(targetEdge: number, cap: number | null = MOSAIC_INDEX_EDGE): number {
@@ -379,6 +384,105 @@ export function echoSampleAt(
     x - x0,
     y - y0,
   )
+}
+
+/**
+ * Smooth-contour sampling. The bilinear path above interpolates between the 4
+ * nearest texels, so an echo contour is a chain of straight segments one texel
+ * long. When a texel is several screen pixels (close zoom) that reads as stair
+ * steps. This path convolves a 4x4 footprint with a cubic B-spline instead:
+ * the contour becomes a smooth curve through the neighbourhood, not a polyline.
+ *
+ * Cubic B-spline weights are all >= 0 and sum to 1, so unlike Catmull-Rom they
+ * cannot overshoot (no ringing, no invented palette entries beyond the range of
+ * the taps). The price is a blur of about one texel, which is why the threshold
+ * below sits under 0.5: an isolated 1-texel echo peaks at (4/6)^2 = 0.444, and
+ * a 0.5 threshold would delete it.
+ */
+
+/**
+ * Fallback switch for the smoothed contours. true draws echo contours with the
+ * cubic B-spline path (16 texture reads per station per pixel); false uses the
+ * bilinear path (4 reads), which is about half the GPU time on a large canvas.
+ * Flip the default here to ship the cheaper shader, or override per page load
+ * with `?contours=bilinear` / `?contours=smooth` to compare on a device.
+ */
+export const MOSAIC_SMOOTH_CONTOURS = true
+
+/** Whether to use smoothed contours, given a location.search string. */
+export function smoothContoursEnabled(search: string, fallback: boolean = MOSAIC_SMOOTH_CONTOURS): boolean {
+  const v = new URLSearchParams(search).get('contours')
+  if (v === 'bilinear') return false
+  if (v === 'smooth') return true
+  return fallback
+}
+
+/** Presence at which the smoothed echo edge is placed (0.5 would be the exact contour). */
+export const SMOOTH_EDGE_THRESHOLD = 0.42
+
+/** Half-width of the edge alpha ramp on the smoothed presence (a few % of a texel). */
+export const SMOOTH_EDGE_BAND = 0.06
+
+/** Cubic B-spline weights for the taps at -1, 0, +1, +2 around the base texel, fraction t in [0, 1). */
+export function bsplineWeights(t: number): [number, number, number, number] {
+  const t2 = t * t
+  const t3 = t2 * t
+  const u = 1 - t
+  return [
+    (u * u * u) / 6,
+    (3 * t3 - 6 * t2 + 4) / 6,
+    (-3 * t3 + 3 * t2 + 3 * t + 1) / 6,
+    t3 / 6,
+  ]
+}
+
+/**
+ * Edge alpha and echo colour from a 4x4 footprint, row-major (`taps[j * 4 + i]`
+ * is texel (x0 - 1 + i, y0 - 1 + j)), with the bilinear fractions fx, fy of the
+ * point inside texel (x0, y0). Same rule as echoEdgeSample: alpha from the
+ * smoothed presence mask, colour from the echo taps only (normalised
+ * convolution), rounded to a palette entry; colours are never blended.
+ */
+export function smoothEchoSample(taps: readonly number[], fx: number, fy: number): EchoSample {
+  const wx = bsplineWeights(fx)
+  const wy = bsplineWeights(fy)
+  let presence = 0
+  let weighted = 0
+  for (let j = 0; j < 4; j++) {
+    for (let i = 0; i < 4; i++) {
+      const v = taps[j * 4 + i]!
+      if (!(v >= 0.5)) continue
+      const w = wx[i]! * wy[j]!
+      presence += w
+      weighted += w * v
+    }
+  }
+  if (!(presence > 0)) return { alpha: 0, index: 0 }
+  const alpha = smoothstep(SMOOTH_EDGE_THRESHOLD - SMOOTH_EDGE_BAND, SMOOTH_EDGE_THRESHOLD + SMOOTH_EDGE_BAND, presence)
+  if (!(alpha > 0)) return { alpha: 0, index: 0 }
+  return { alpha, index: roundPaletteIndex(weighted / presence) }
+}
+
+/** smoothEchoSample at normalised (u, v), with GL-style texel centres and edge clamping. */
+export function smoothEchoSampleAt(
+  texel: (x: number, y: number) => number,
+  width: number,
+  height: number,
+  u: number,
+  v: number,
+): EchoSample {
+  const x = u * width - 0.5
+  const y = v * height - 0.5
+  const x0 = Math.floor(x)
+  const y0 = Math.floor(y)
+  const taps: number[] = []
+  for (let j = -1; j <= 2; j++) {
+    const yy = Math.min(height - 1, Math.max(0, y0 + j))
+    for (let i = -1; i <= 2; i++) {
+      taps.push(texel(Math.min(width - 1, Math.max(0, x0 + i)), yy))
+    }
+  }
+  return smoothEchoSample(taps, x - x0, y - y0)
 }
 
 /**
