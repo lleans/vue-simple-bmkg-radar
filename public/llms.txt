@@ -1,0 +1,25 @@
+# BMKG Radar Viewer
+
+> A free, independent web map that shows live weather radar for Indonesia. It overlays the reflectivity frames of BMKG's SI-DARMA radar stations on one map, with a 5-minute playback timeline and a 48-hour archive. It is not an official BMKG website.
+
+Canonical URL: https://darma-radar.lleans.dev/
+
+## What it shows
+
+- Each circle on the map is one BMKG radar station. The coloured area inside is the rain that station measured on its last scan; the ring marks about 240 km of coverage.
+- Colour follows BMKG's five rain-intensity classes: very light (0-20 dBZ, under 1 mm/h), light (20-35 dBZ, 1-5 mm/h), moderate (35-45 dBZ, 5-10 mm/h), heavy (45-55 dBZ, 10-20 mm/h) and very heavy (above 55 dBZ, over 20 mm/h).
+- 14 radar products: column maximum reflectivity (CMAX), CAPPI altitude slices, surface rainfall intensity, rain accumulated over 1, 6, 12 and 24 hours, nowcast and rain forecast.
+- Playback of the previous hour, an archive of the last 48 hours, and a vertical cross-section (VCUT) between two points.
+- Stations scan roughly every 5 to 10 minutes. Each station is matched to its closest observation on a shared 5-minute timeline.
+
+## Data and attribution
+
+- Radar imagery and product descriptions: BMKG (Badan Meteorologi, Klimatologi, dan Geofisika), through its SI-DARMA radar integration system. BMKG asks that it be credited as the source of any reuse of its radar products. https://www.bmkg.go.id/cuaca/radar/Indonesia
+- Basemap: OpenFreeMap, with data from OpenStreetMap contributors.
+- For official weather warnings and forecasts, use BMKG: https://www.bmkg.go.id
+
+## Links
+
+- [Live map](https://darma-radar.lleans.dev/): the interactive radar viewer and a plain-language guide to reading it
+- [Source code](https://github.com/lleans/vue-simple-bmkg-radar): Nuxt 4 / Vue 3 / MapLibre GL, fully static, no server
+- [Radar API reference](https://github.com/lleans/vue-simple-bmkg-radar/blob/main/docs/DARMA_RADAR_API.md): the proxy API the viewer reads from

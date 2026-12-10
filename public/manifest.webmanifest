@@ -1,0 +1,15 @@
+{
+  "name": "BMKG Radar Viewer",
+  "short_name": "BMKG Radar",
+  "description": "Free live weather radar map for Indonesia, from BMKG's SI-DARMA radar stations.",
+  "lang": "en",
+  "start_url": "/",
+  "scope": "/",
+  "display": "browser",
+  "background_color": "#020617",
+  "theme_color": "#020617",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" }
+  ]
+}
