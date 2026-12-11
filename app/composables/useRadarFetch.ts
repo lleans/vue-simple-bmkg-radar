@@ -6,9 +6,11 @@
 // the next attempt — so a short bounded retry recovers it instead of marking
 // the station failed for minutes.
 //
-// Only network-level failures are retried. A well-formed response with
-// `ok: false` is a real answer from the API and is returned as-is, so we never
-// hammer the worker for a genuinely bad request.
+// Only network-level failures are retried, once, after a short pause. A
+// well-formed response with `ok: false` is a real answer from the API and is
+// returned as-is, so we never hammer the worker for a genuinely bad request.
+// A 429 (rate limited) is never retried either: its status is below 500, and
+// the caller pauses all requests until Retry-After instead.
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
@@ -38,7 +40,7 @@ export interface RetryOptions {
  */
 export async function withRetry<T>(
   fn: (attempt: number) => Promise<T>,
-  { attempts = 3, baseDelayMs = 400, signal }: RetryOptions = {},
+  { attempts = 2, baseDelayMs = 1500, signal }: RetryOptions = {},
 ): Promise<T> {
   let lastError: unknown
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -48,8 +50,8 @@ export async function withRetry<T>(
     } catch (e) {
       lastError = e
       if (!isTransient(e) || attempt === attempts) throw e
-      // 400ms, 800ms, ... small enough to feel instant, long enough to clear a
-      // rolling deploy blip.
+      // 1.5 s before the single retry: long enough to clear a rolling deploy
+      // blip, without doubling the request count on a struggling API.
       await sleep(baseDelayMs * 2 ** (attempt - 1))
     }
   }

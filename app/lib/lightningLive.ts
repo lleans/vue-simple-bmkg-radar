@@ -628,10 +628,11 @@ export function createRestPoller(
 
 // --- Socket client plumbing ------------------------------------------------
 
-// Reconnect backoff: 1 s, 2 s, 4 s, ... capped at 30 s. `failures` is the
+// Reconnect backoff: 3 s, 6 s, 12 s, ... capped at 30 s. `failures` is the
 // number of consecutive failures already counted, so the first retry waits
-// 1 s and the sixth and later wait the 30 s cap.
-export const RECONNECT_MIN_MS = 1000
+// 3 s and the fifth and later wait the 30 s cap. Starting at 3 s keeps a
+// flapping socket well inside the API's new-connection limit per address.
+export const RECONNECT_MIN_MS = 3000
 export const RECONNECT_MAX_MS = 30_000
 
 export function nextReconnectDelayMs(failures: number): number {

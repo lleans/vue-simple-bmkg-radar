@@ -7,6 +7,7 @@ import type { RadarProductCode } from './radarProducts'
 import { withRetry } from './useRadarFetch'
 import { withCorsReadableFrame } from '~/lib/radarFrameUrl'
 import { refreshCacheQuery } from '~/lib/radarTimeline'
+import { backoffUntil, isRateLimited, parseRetryAfterSeconds } from '~/lib/radarBackoff'
 
 export interface RadarStation {
   id: string
@@ -85,7 +86,9 @@ async function fetchWithDeadline<T>(url: string, ms = PRODUCT_TIMEOUT_MS): Promi
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), ms)
   try {
-    return await $fetch<T>(url, { signal: controller.signal })
+    // retry: false: ofetch would otherwise re-send once on 429/5xx; withRetry owns
+    // retries, and a 429 must never be retried.
+    return await $fetch<T>(url, { signal: controller.signal, retry: false })
   } finally {
     clearTimeout(timer)
   }
@@ -126,14 +129,22 @@ export const useRadarApi = () => {
   // Stations currently waiting on a nowcast response (excludes cache hits).
   // The loading chip in the legend surfaces this list on hover.
   const loadingStations = useState<string[]>('radar:loadingStations', () => [])
+  // When each station's nowcast last loaded (ms), for the current product only.
+  // A station that comes back into view is force-refreshed when this is old.
+  const fetchedAtByStation = useState<Record<string, number>>('radar:fetchedAt', () => ({}))
+  // The API answered 429: no radar request goes out before this time (ms); 0 when not paused.
+  const backoffUntilMs = useState<number>('radar:backoffUntil', () => 0)
 
   const fetchStations = async () => {
     stationsLoading.value = true
     stationsError.value = null
     try {
-      const res = await $fetch<Envelope<{ stations: RadarStation[] }>>(
+      // One retry for a transient network error or 5xx (it runs once at mount, so
+      // a single deploy blip would otherwise leave the map empty); never on a 429.
+      const res = await withRetry(() => $fetch<Envelope<{ stations: RadarStation[] }>>(
         `${base}/api/stations`,
-      )
+        { retry: false },
+      ))
       if (res.ok) stations.value = res.data.stations
       else stationsError.value = res.message ?? res.error ?? 'unknown error'
     } catch (e) {
@@ -151,7 +162,10 @@ export const useRadarApi = () => {
   // it to pull the newest frame list and latest times for the stations in view.
   const fetchProduct = (stationId: string, force = false): Promise<RadarProduct | null> => {
     const code = product.value
+    const requestedResolution = resolution.value
     const cached = productsByStation.value[stationId]
+    // Paused by a rate limit: keep what we have, send nothing, mark nothing failed.
+    if (Date.now() < backoffUntilMs.value) return Promise.resolve(cached ?? null)
     if (!force && cached && cached.product === code) return Promise.resolve(cached)
     if (!force && failedStations.value[stationId]) return Promise.resolve(null)
     const key = `${stationId}:${code}`
@@ -165,11 +179,13 @@ export const useRadarApi = () => {
         // Transient failures (no CORS header from a mid-deploy instance) are
         // retried; a real API answer is returned as-is.
         const res = await withRetry(() =>
-          fetchWithDeadline<Envelope<RadarProduct>>(`${base}/api/nowcast/${stationId}?product=${code}&resolution=${resolution.value}${refreshCacheQuery(force, Date.now())}`),
+          fetchWithDeadline<Envelope<RadarProduct>>(`${base}/api/nowcast/${stationId}?product=${code}&resolution=${requestedResolution}${refreshCacheQuery(force, Date.now())}`),
         )
         // The product may have been switched while in flight: drop the
         // stale answer instead of mixing products on the map.
-        if (product.value !== code) return null
+        // Same for the resolution: an answer at the old size must not be stored
+        // (with a fresh fetch time) after the map cleared it.
+        if (product.value !== code || resolution.value !== requestedResolution) return null
         if (res.ok) {
           // Full-resolution frames come back as bucket URLs the mosaic cannot read; route them via wsrv.
           const data: RadarProduct = {
@@ -178,14 +194,22 @@ export const useRadarApi = () => {
             last_hour: (res.data.last_hour ?? []).map(withCorsReadableFrame),
           }
           productsByStation.value = { ...productsByStation.value, [stationId]: data }
+          fetchedAtByStation.value = { ...fetchedAtByStation.value, [stationId]: Date.now() }
           failedStations.value = omit(failedStations.value, stationId)
           failedNow.value = omit(failedNow.value, stationId)
           return data
         }
         failedStations.value = { ...failedStations.value, [stationId]: true }
         failedNow.value = { ...failedNow.value, [stationId]: true }
-      } catch {
-        if (product.value === code) {
+      } catch (e) {
+        if (isRateLimited(e)) {
+          // The API asked us to slow down: pause every radar request until
+          // Retry-After, keep the previous data and do not mark the station failed.
+          const now = Date.now()
+          const header = (e as { response?: { headers?: { get?: (name: string) => string | null } } })
+            .response?.headers?.get?.('retry-after') ?? null
+          backoffUntilMs.value = backoffUntil(now, parseRetryAfterSeconds(header, now))
+        } else if (product.value === code) {
           failedStations.value = { ...failedStations.value, [stationId]: true }
           failedNow.value = { ...failedNow.value, [stationId]: true }
         }
@@ -231,6 +255,7 @@ export const useRadarApi = () => {
     if (product.value === code) return
     product.value = code
     productsByStation.value = {}
+    fetchedAtByStation.value = {}
     failedStations.value = {}
     failedNow.value = {}
   }
@@ -244,6 +269,8 @@ export const useRadarApi = () => {
     stationsError,
     stationsLoading,
     productsByStation,
+    fetchedAtByStation,
+    backoffUntilMs,
     productsLoading,
     loadingStations,
     failedNow,

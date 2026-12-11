@@ -99,10 +99,11 @@ export function shouldRefetchOnReturn(lastRefetchMs: number | null, nowMs: numbe
 
 /**
  * True when a periodic radar refresh may run now: the page is visible and no
- * previous refresh is still in flight (ticks never stack).
+ * previous refresh is still in flight (ticks never stack), and the API has not
+ * asked us to pause (HTTP 429).
  */
-export function shouldPollRadar(hidden: boolean, inFlight: boolean): boolean {
-  return !hidden && !inFlight
+export function shouldPollRadar(hidden: boolean, inFlight: boolean, paused = false): boolean {
+  return !hidden && !inFlight && !paused
 }
 
 // --- Resume from the last viewed frame -------------------------------------

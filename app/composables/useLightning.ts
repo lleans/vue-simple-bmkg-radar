@@ -135,7 +135,7 @@ export const useLightning = () => {
     loading.value = true
     lastRestAt.value = Date.now()
     try {
-      const res = await $fetch<LightningEnvelope>(`${base}/api/lightning`)
+      const res = await $fetch<LightningEnvelope>(`${base}/api/lightning`, { retry: false })
       // The layer may have been switched off while the request was in flight.
       if (enabled.value && res?.ok) {
         restStrikes = res.data?.strikes ?? []
