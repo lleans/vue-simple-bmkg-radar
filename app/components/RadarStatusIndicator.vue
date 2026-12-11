@@ -19,21 +19,25 @@ const props = defineProps<{
   names?: Record<string, string>
   // Stations currently being fetched (for the loading hover list).
   inFlightStations?: string[]
+  // Seconds left in a rate-limit pause (HTTP 429); 0 or missing when not paused.
+  pausedSeconds?: number
 }>()
 
 const failedCount = computed(() => props.failed.length)
 
 // Only two states: something is wrong, or work is in flight. Success shows
 // nothing at all — the map itself is the confirmation.
-const state = computed<'loading' | 'failed' | 'idle'>(() => {
+const state = computed<'paused' | 'loading' | 'failed' | 'idle'>(() => {
+  if ((props.pausedSeconds ?? 0) > 0) return 'paused'
   if (failedCount.value > 0) return 'failed'
   if (props.loading || props.count > 0) return 'loading'
   return 'idle'
 })
 
-const label = computed(() => String(props.count))
+const label = computed(() => (state.value === 'paused' ? `${props.pausedSeconds}s` : String(props.count)))
 
 const ariaLabel = computed(() => {
+  if (state.value === 'paused') return `Too many requests, retrying in ${props.pausedSeconds} seconds`
   if (state.value === 'loading') return `${props.count} request${props.count === 1 ? '' : 's'} in progress`
   return `${failedCount.value} radar${failedCount.value === 1 ? '' : 's'} failed to load`
 })
@@ -43,17 +47,20 @@ const failedList = computed(() => props.failed.map(id => `${id} · ${nameOf(id)}
 const loadingList = computed(() => (props.inFlightStations ?? []).map(id => `${id} · ${nameOf(id)}`))
 
 // One shared popover body, so loading and failure read identically.
-const panelTitle = computed(() =>
-  state.value === 'loading' ? 'Loading in progress' : `${failedCount.value} failed to load`,
-)
-const panelNote = computed(() =>
-  state.value === 'loading'
+const panelTitle = computed(() => {
+  if (state.value === 'paused') return 'Paused'
+  return state.value === 'loading' ? 'Loading in progress' : `${failedCount.value} failed to load`
+})
+const panelNote = computed(() => {
+  if (state.value === 'paused') return 'The server asked us to slow down. Updates resume automatically.'
+  return state.value === 'loading'
     ? 'Only real network requests are counted — cache hits are silent.'
-    : 'No data is available for these right now.',
-)
-const panelItems = computed(() =>
-  state.value === 'loading' ? loadingList.value : failedList.value,
-)
+    : 'No data is available for these right now.'
+})
+const panelItems = computed(() => {
+  if (state.value === 'paused') return []
+  return state.value === 'loading' ? loadingList.value : failedList.value
+})
 const panelEmpty = computed(() =>
   state.value === 'loading' ? 'Downloading radar frames…' : 'No station names available.',
 )
@@ -69,7 +76,11 @@ const panelEmpty = computed(() =>
           :role="state === 'failed' ? 'alert' : 'status'"
           :aria-label="ariaLabel"
         >
-          <template v-if="state === 'loading'">
+          <template v-if="state === 'paused'">
+            <span class="inline-block size-3 rounded-full border-2 border-foreground/40" aria-hidden="true" />
+            <span class="tabular-nums">{{ label }}</span>
+          </template>
+          <template v-else-if="state === 'loading'">
             <span class="inline-block size-3 animate-spin rounded-full border-2 border-foreground/20 border-t-foreground" aria-hidden="true" />
             <span class="tabular-nums">{{ label }}</span>
           </template>
@@ -94,7 +105,7 @@ const panelEmpty = computed(() =>
           <ul v-if="panelItems.length" class="mt-2 max-h-48 overflow-y-auto rounded-md border border-border/40 bg-background/30 p-1.5 text-[11px]">
             <li v-for="s in panelItems" :key="s" class="py-0.5">{{ s }}</li>
           </ul>
-          <p v-else class="mt-2 text-[11px] text-muted-foreground">{{ panelEmpty }}</p>
+          <p v-else-if="state !== 'paused'" class="mt-2 text-[11px] text-muted-foreground">{{ panelEmpty }}</p>
         </HoverCardContent>
       </HoverCardPortal>
     </HoverCardRoot>

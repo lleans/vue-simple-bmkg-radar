@@ -113,7 +113,7 @@ export const useStationCatalog = () => {
     const run = (async () => {
       loading.value = true
       try {
-        const res = await $fetch<StationCatalogEnvelope>(`${base}/api/stations/catalog`)
+        const res = await $fetch<StationCatalogEnvelope>(`${base}/api/stations/catalog`, { retry: false })
         // The contract's success shape. `ok:false` is the 502 shape, which
         // ofetch would normally throw for; handle both the same way.
         if (res?.ok && res.data) {

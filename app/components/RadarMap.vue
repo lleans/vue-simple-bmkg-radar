@@ -62,6 +62,7 @@ import {
   type DetectorTarget,
 } from '~/lib/lightningDetectors'
 import { createDebouncer, frameForVcut, pickVcutTime } from '~/lib/vcutTime'
+import { POLL_BATCH_MAX, pollBatch, staleIds } from '~/lib/radarPoll'
 import { useRadarArchive } from '~/composables/useRadarArchive'
 import { RADAR_SCALES, radarProductInfo } from '~/composables/radarProducts'
 import { mosaicIndexEdge, mosaicPaletteFor, productHasAnnotations } from '~/lib/radarMosaic'
@@ -90,6 +91,8 @@ const {
   fetchProducts,
   resolution,
   base,
+  fetchedAtByStation,
+  backoffUntilMs,
 } = useRadarApi()
 
 // --- Lightning layer -------------------------------------------------------
@@ -939,7 +942,7 @@ async function requestVcut(start: [number, number], end: [number, number]) {
       datetime: formatUtcMinute(date),
       resolution: resolution.value,
     })
-    const res = await $fetch<RadarEnvelope<RadarVcut>>(`${base}/api/vcut/${station.id}?${params}`, { signal: controller.signal })
+    const res = await $fetch<RadarEnvelope<RadarVcut>>(`${base}/api/vcut/${station.id}?${params}`, { signal: controller.signal, retry: false })
     // Dismissed or superseded while in flight: drop the result.
     if (vcutDismissed.value || seq !== vcutRequestSeq) return
     if (!res.ok) throw envelopeError(res, 'Could not generate vertical cut.')
@@ -1104,6 +1107,7 @@ async function requestTimeseries(lngLat?: { lat: number, lng: number }) {
   try {
     const res = await $fetch<RadarEnvelope<RadarTimeseries>>(
       `${base}/api/timeseries/${timeseriesStationId.value}?${params}`,
+      { retry: false },
     )
     if (!res.ok) throw envelopeError(res, 'Could not load point timeseries.')
     timeseriesResult.value = res.data
@@ -1617,10 +1621,15 @@ function scheduleVisibleUpdate(delay = 100) {
   }, delay)
 }
 
-// Fetch the stations in view that don't have the current product yet.
-function loadVisible() {
+// Fetch the stations in view that don't have the current product yet, then
+// force-refresh the ones whose data is older than STALE_ON_ENTER_MS (a station
+// that scrolled away is no longer polled, so it may come back out of date).
+async function loadVisible() {
   const ids = [...visibleIds.value]
-  if (ids.length) fetchProducts(ids, 6)
+  if (!ids.length) return
+  await fetchProducts(ids, 6)
+  const stale = staleIds(ids, fetchedAtByStation.value, Date.now())
+  if (stale.length) await fetchProducts(stale, 6, true)
 }
 watch(visibleIds, loadVisible)
 watch(product, loadVisible)
@@ -1719,19 +1728,49 @@ function advanceLiveWindowToNewest() {
   liveWindowEnd.value = advanceLiveWindowEnd(liveWindowEnd.value, newestProductTime())
 }
 
-// Every station, not only those in view: a station that scrolled away must not
-// keep stale frames, and the window end is the newest scan anywhere (see
-// advanceLiveWindowEnd). Six at a time, so the proxy sees a steady trickle.
+// Only the stations in view, and at most POLL_BATCH_MAX of them per refresh,
+// oldest data first (the selected station always comes along). Zoomed out about
+// 45 stations are on screen: refreshing all of them every minute would cost
+// about 65,000 Worker requests a day per open tab, so they take turns and each
+// one is refreshed at least every 5 minutes. Zoomed in, there are usually no more
+// than POLL_BATCH_MAX stations in view, so every one is refreshed each minute.
+// A station that scrolled away is refreshed when it comes back into view if its
+// data is old (loadVisible). Six at a time, so the proxy sees a steady trickle.
 async function refreshVisibleProducts() {
-  const ids = stations.value.map(s => s.id)
+  const ids = pollBatch(visibleIds.value, fetchedAtByStation.value, POLL_BATCH_MAX, selectedStationId.value)
   if (ids.length) await fetchProducts(ids, 6, true)
   advanceLiveWindowToNewest()
 }
 
+/** True while the API's 429 back-off is running: no radar requests go out. */
+function radarPaused(): boolean {
+  return Date.now() < backoffUntilMs.value
+}
+
+// Seconds left in the 429 pause, for the status indicator. Ticks once a second
+// only while paused; 0 otherwise.
+const pausedSeconds = ref(0)
+let pausedTimer: ReturnType<typeof setInterval> | null = null
+function updatePausedSeconds() {
+  const left = Math.ceil((backoffUntilMs.value - Date.now()) / 1000)
+  pausedSeconds.value = left > 0 ? left : 0
+  if (pausedSeconds.value === 0 && pausedTimer) {
+    clearInterval(pausedTimer)
+    pausedTimer = null
+  }
+}
+watch(backoffUntilMs, () => {
+  updatePausedSeconds()
+  if (pausedSeconds.value > 0 && !pausedTimer) pausedTimer = setInterval(updatePausedSeconds, 1000)
+})
+onUnmounted(() => {
+  if (pausedTimer) clearInterval(pausedTimer)
+})
+
 let lastReturnRefetchMs: number | null = null
 async function refreshOnReturn() {
   const now = Date.now()
-  if (shouldRefetchOnReturn(lastReturnRefetchMs, now)) {
+  if (!radarPaused() && shouldRefetchOnReturn(lastReturnRefetchMs, now)) {
     lastReturnRefetchMs = now
     await refreshVisibleProducts()
   }
@@ -1743,7 +1782,7 @@ async function refreshOnReturn() {
 let radarPollTimer: ReturnType<typeof setInterval> | null = null
 let radarPollInFlight = false
 async function pollRadar() {
-  if (!map || !shouldPollRadar(document.hidden, radarPollInFlight)) return
+  if (!map || !shouldPollRadar(document.hidden, radarPollInFlight, radarPaused())) return
   radarPollInFlight = true
   try {
     await refreshVisibleProducts()
@@ -2093,6 +2132,7 @@ watch([visibleIds, viewportSize], () => {
 
 watch(resolution, () => {
   productsByStation.value = {}
+  fetchedAtByStation.value = {}
   for (const url of [...imageCache.keys()]) {
     imageCache.delete(url)
     bitmapScaler.dispose(url)
@@ -2556,6 +2596,7 @@ const tzAbbrev = computed(() => {
         :succeeded="succeededStationCount"
         :names="stationNames"
         :in-flight-stations="loadingStations"
+        :paused-seconds="pausedSeconds"
         @retry="retryFailedStations"
       />
       <!-- The legend is opaque to the pointer so the map's "grab" cursor does

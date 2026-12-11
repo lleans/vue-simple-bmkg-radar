@@ -718,18 +718,19 @@ describe('REST poll schedule', () => {
 })
 
 describe('nextReconnectDelayMs', () => {
-  it('backs off from 1 s, doubling each consecutive failure, capped at 30 s', () => {
-    expect(RECONNECT_MIN_MS).toBe(1000)
+  it('backs off from 3 s, doubling each consecutive failure, capped at 30 s', () => {
+    expect(RECONNECT_MIN_MS).toBe(3000)
     expect(RECONNECT_MAX_MS).toBe(30_000)
-    expect(nextReconnectDelayMs(0)).toBe(1000)
-    expect(nextReconnectDelayMs(1)).toBe(2000)
-    expect(nextReconnectDelayMs(4)).toBe(16000)
-    expect(nextReconnectDelayMs(5)).toBe(30_000)
+    expect(nextReconnectDelayMs(0)).toBe(3000)
+    expect(nextReconnectDelayMs(1)).toBe(6000)
+    expect(nextReconnectDelayMs(2)).toBe(12_000)
+    expect(nextReconnectDelayMs(3)).toBe(24_000)
+    expect(nextReconnectDelayMs(4)).toBe(30_000)
     expect(nextReconnectDelayMs(10)).toBe(30_000)
   })
 
   it('treats negative failure counts like the first retry', () => {
-    expect(nextReconnectDelayMs(-1)).toBe(1000)
+    expect(nextReconnectDelayMs(-1)).toBe(3000)
   })
 })
 

@@ -107,7 +107,7 @@ export const useRadarArchive = () => {
     try {
       const params = new URLSearchParams({ product: code, start: startCompact, end: endCompact, resolution: resolution.value })
       const res = await withRetry(
-        () => $fetch<ArchiveEnvelope>(`${base}/api/archive/${station}?${params}`, { signal: ac.signal }),
+        () => $fetch<ArchiveEnvelope>(`${base}/api/archive/${station}?${params}`, { signal: ac.signal, retry: false }),
         { signal: ac.signal },
       )
       // A newer request superseded this one: drop the result entirely.

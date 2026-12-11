@@ -354,6 +354,11 @@ describe('periodic radar poll', () => {
     expect(shouldPollRadar(false, true)).toBe(false)
     expect(shouldPollRadar(true, true)).toBe(false)
   })
+
+  it('does not poll while paused by a rate limit', () => {
+    expect(shouldPollRadar(false, false, true)).toBe(false)
+    expect(shouldPollRadar(false, false, false)).toBe(true)
+  })
 })
 
 describe('live window follows a newer scan', () => {
