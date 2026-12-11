@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { CalendarClock, CloudRain, CloudSunRain, Layers, MapPin, Play, Radar, Slice } from '@lucide/vue'
 import { RADAR_INTENSITY_BANDS, RADAR_PRODUCTS, bandsFor } from '~/composables/radarProducts'
-import { FAQ } from '~/lib/seo'
 
 const props = defineProps<{ product: string }>()
 
@@ -24,42 +24,75 @@ const rows = computed(() =>
   }),
 )
 
-type ProductItem = (typeof RADAR_PRODUCTS)[number]
+// Plain-language version of the product catalogue. BMKG's full wording stays
+// in radarProducts.ts and shows in the map's product picker; this page only
+// says what each product is for. `codes` are the product codes a row covers,
+// so the one being viewed can be highlighted.
+const productGroups = [
+  {
+    id: 'reflectivity',
+    icon: Radar,
+    title: 'Reflectivity',
+    about: 'How hard it’s raining',
+    rows: [
+      { label: 'CMAX', codes: ['CMAX'], text: 'Strongest echo above each point. The default view.' },
+      { label: 'CMAXHWIND', codes: ['CMAXHWIND'], text: 'Same, plus wind arrows' },
+      { label: 'CMAXSSA', codes: ['CMAXSSA'], text: 'Same, plus storm cells' },
+    ],
+  },
+  {
+    id: 'cappi',
+    icon: Layers,
+    title: 'Altitude slices',
+    about: 'Rain at one fixed height',
+    rows: [
+      { label: 'CAPPI005', codes: ['CAPPI005'], text: '0.5 km up' },
+      { label: 'CAPPI005HWIND', codes: ['CAPPI005HWIND'], text: '0.5 km up, plus wind' },
+      { label: 'CAPPI010', codes: ['CAPPI010'], text: '1 km up' },
+      { label: 'CAPPI010HWIND', codes: ['CAPPI010HWIND'], text: '1 km up, plus wind' },
+    ],
+  },
+  {
+    id: 'rain',
+    icon: CloudRain,
+    title: 'Rainfall',
+    about: 'How much water falls',
+    rows: [
+      { label: 'SRI', codes: ['SRI'], text: 'Right now, in mm/h' },
+      { label: 'PAC01H–24H', codes: ['PAC01H', 'PAC06H', 'PAC12H', 'PAC24H'], text: 'Total over the last 1, 6, 12 or 24 hours' },
+    ],
+  },
+  {
+    id: 'forecast',
+    icon: CloudSunRain,
+    title: 'Forecast',
+    about: 'What’s coming next',
+    rows: [
+      { label: 'STEPS', codes: ['STEPS'], text: 'Storm echoes for the next 1–3 hours' },
+      { label: 'QPF', codes: ['QPF'], text: 'Expected rainfall total' },
+    ],
+    note: 'A prediction, not an observation.',
+  },
+] as const
 
-const grouped = computed(() => {
-  const groups: { label: string, items: ProductItem[] }[] = []
-  for (const p of RADAR_PRODUCTS) {
-    let g = groups.find(x => x.items.some(i => i.group === p.group))
-    if (!g) {
-      g = { label: p.group, items: [] }
-      groups.push(g)
-    }
-    g.items.push(p)
-  }
-  const labels: Record<string, string> = {
-    reflectivity: 'Reflectivity (dBZ)',
-    cappi: 'Altitude slices (CAPPI)',
-    rain: 'Rainfall',
-    forecast: 'Forecast',
-  }
-  return groups.map(g => ({ ...g, label: labels[g.label] ?? g.label }))
-})
+const tips = [
+  { icon: Play, t: 'Play the last hour', d: 'Drag the scrubber to replay the past hour.' },
+  { icon: CalendarClock, t: 'Go back further', d: 'Switch to Archive to pick a date and time. It keeps the last 48 hours.' },
+  { icon: Slice, t: 'Slice a storm', d: 'Turn on VCUT, then tap two points to see the storm from the side: height against strength.' },
+  { icon: MapPin, t: 'Rain at a point', d: 'Alt-click any spot to see how its rain changed through the day.' },
+]
 
-const groupNames = computed(() => {
-  const labels: Record<string, string> = {
-    reflectivity: 'Reflectivity — how much energy the rain echoes back',
-    cappi: 'Altitude slices — the same echo at one fixed height',
-    rain: 'Rainfall — how much water is actually falling',
-    forecast: 'Forecast — where the rain is heading',
-  }
-  return labels
-})
+const steps = [
+  { t: 'A radar scans the sky', d: 'BMKG runs 46 radar sites. Each one sweeps a beam every 5–10 minutes and measures how much rain echoes back.' },
+  { t: 'SI-DARMA collects the scans', d: 'BMKG’s SI-DARMA system gathers every site’s scans and publishes them as images: reflectivity, rain rate, totals and forecasts.' },
+  { t: 'This page shows the image', d: 'The app asks for the product and time you picked and places the image over that station. Stations scan on their own schedules, so each is matched to its closest scan in time.' },
+]
 </script>
 
 <template>
   <section class="relative border-t border-border/50 bg-background">
     <div class="mx-auto max-w-6xl px-6 py-20 sm:py-28">
-      <!-- Intro -->
+      <!-- 1. What am I looking at? -->
       <div class="max-w-3xl">
         <p class="text-xs font-medium uppercase tracking-[0.18em] text-muted-foreground">
           About this map
@@ -68,10 +101,8 @@ const groupNames = computed(() => {
           Live weather radar for Indonesia
         </h1>
         <p class="mt-4 text-base leading-relaxed text-muted-foreground">
-          Every circle on the map is a single BMKG radar station. The coloured blob inside it is
-          the echo that station measured on its last scan — the more energy the raindrops sent
-          back, the brighter the colour. Overlay the circles and you get a live picture of
-          where it is raining across the archipelago.
+          Every circle on the map is one BMKG radar station. The coloured area inside it is what
+          that station detected on its last scan: the brighter the colour, the heavier the rain.
         </p>
       </div>
 
@@ -103,127 +134,29 @@ const groupNames = computed(() => {
             What one station looks like
           </h2>
           <p class="mt-2 text-sm leading-relaxed text-muted-foreground">
-            Each circle is a single radar. The dashed ring marks the edge of its coverage —
-            about 240 km from the mast at the centre. Everything inside that ring is what
-            this one station could see on its last sweep; everything outside it, it could not.
+            The dashed ring is the edge of the radar’s range, about 240 km from the mast at the
+            centre. Outside it, that station sees nothing, so a few places near the edge of the
+            network aren’t covered.
           </p>
           <p class="mt-3 text-sm leading-relaxed text-muted-foreground">
-            The colour is how hard the rain is coming back. Pale blue is barely anything.
-            Green is a proper shower. Yellow and orange mean it is pouring, and a dark red
-            core is a storm cell. No colour at all simply means no rain was detected here.
-          </p>
-          <p class="mt-3 text-sm leading-relaxed text-muted-foreground">
-            Because no radar can see past its own ring, neighbouring stations overlap to close
-            the gaps. Near the edges of the network, where coverage runs out, there are places
-            this map genuinely cannot tell you about.
+            Pale blue is a drizzle, green a proper shower, yellow and orange heavy rain, and a
+            dark red core a storm cell. No colour means no rain was detected.
           </p>
         </div>
       </figure>
 
-      <!-- How a frame is found -->
-      <div class="mt-16">
-        <h2 class="text-xl font-semibold tracking-tight text-foreground">
-          How each frame is found
-        </h2>
-        <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-          Nothing is drawn from guesswork. Every pixel on screen comes from a file the
-          upstream service already published.
-        </p>
-
-        <ol class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <li
-            v-for="(step, i) in [
-              { t: 'A radar scans the sky', d: 'BMKG runs 46 radar sites nationwide, each sweeping a rotating beam every 5–10 minutes. C-band radars reach 150–250 km; X-band radars are shorter but see smaller droplets better.' },
-              { t: 'Doppler shift becomes colour', d: 'The frequency shift of the returning echo gives the size and speed of the raindrops. Reflectivity (dBZ) is the standard measure of that energy, and the agency paints it into the colour scale you see here.' },
-              { t: 'SI-DARMA gathers the sites', d: 'BMKG’s SI-DARMA system pulls every site’s volume scans into one archive, turns them into products (reflectivity, rain rate, accumulations, nowcasts) and republishes them as PNG.' },
-              { t: 'This page fetches the PNG', d: 'Each frame is a 4084×4084 image covering roughly 500 km across. The app asks for the product and time it needs, then places the image over that station’s position.' },
-            ]"
-            :key="i"
-            class="rounded-2xl border border-border/60 bg-card/60 p-5"
-          >
-            <div class="flex size-7 items-center justify-center rounded-full bg-foreground/10 font-mono text-xs font-semibold text-foreground">
-              {{ i + 1 }}
-            </div>
-            <h3 class="mt-3 text-sm font-semibold text-foreground">
-              {{ step.t }}
-            </h3>
-            <p class="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-              {{ step.d }}
-            </p>
-          </li>
-        </ol>
-
-        <!-- Real BMKG radar stations & hardware -->
-        <div class="mt-8 grid gap-4 sm:grid-cols-3">
-          <div class="group overflow-hidden rounded-2xl border border-border/60 bg-card/60 transition-colors hover:border-border">
-            <div class="aspect-[4/3] overflow-hidden bg-muted/40">
-              <img
-                src="/images/radar-tower-station.jpeg"
-            width="495"
-            height="619"
-                alt="BMKG weather radar station tower with protective radome"
-                class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                loading="lazy"
-                decoding="async"
-              >
-            </div>
-            <div class="p-3.5">
-              <p class="text-xs font-semibold text-foreground">Fixed Radar Tower</p>
-              <p class="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">Permanent BMKG observation tower equipped with a weather radome.</p>
-            </div>
-          </div>
-
-          <div class="group overflow-hidden rounded-2xl border border-border/60 bg-card/60 transition-colors hover:border-border">
-            <div class="aspect-[4/3] overflow-hidden bg-muted/40">
-              <img
-                src="/images/radar-dish-scanning.jpeg"
-            width="516"
-            height="387"
-                alt="Doppler dual-dish radar antenna mechanism scanning the sky"
-                class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                loading="lazy"
-                decoding="async"
-              >
-            </div>
-            <div class="p-3.5">
-              <p class="text-xs font-semibold text-foreground">Doppler Scanner</p>
-              <p class="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">Dual-dish rotating beam antenna inside the radome measuring radial velocity.</p>
-            </div>
-          </div>
-
-          <div class="group overflow-hidden rounded-2xl border border-border/60 bg-card/60 transition-colors hover:border-border">
-            <div class="aspect-[4/3] overflow-hidden bg-muted/40">
-              <img
-                src="/images/radar-mcrc-mobile.webp"
-            width="1200"
-            height="2133"
-                alt="MCRC Mobil Cuaca Respon Cepat - BMKG mobile weather radar truck"
-                class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                loading="lazy"
-                decoding="async"
-              >
-            </div>
-            <div class="p-3.5">
-              <p class="text-xs font-semibold text-foreground">MCRC Mobile Unit</p>
-              <p class="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">Mobil Cuaca Respon Cepat deployed for emergency and targeted field monitoring.</p>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Reading the colours -->
+      <!-- 2. What do the colours mean? -->
       <div class="mt-16 grid gap-10 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
         <div>
           <h2 class="text-xl font-semibold tracking-tight text-foreground">
             Reading the colours
           </h2>
           <p class="mt-2 text-sm leading-relaxed text-muted-foreground">
-            The scale runs from 5 to 75 dBZ. The higher the value, the heavier the rain.
-            These are the official BMKG intensity classes, shown with the exact colours used
-            on the map.
+            The stronger the echo, the heavier the rain. These are BMKG’s five rain classes, in
+            the same colours as the map.
           </p>
           <p class="mt-3 text-sm leading-relaxed text-muted-foreground">
-            Hover any colour on the legend in the bottom-right corner for its class.
+            Hover a colour on the legend in the bottom-right corner to see its class.
           </p>
         </div>
 
@@ -273,66 +206,78 @@ const groupNames = computed(() => {
         </div>
       </div>
 
-      <!-- Products -->
+      <!-- 3. What can I show? -->
       <div class="mt-16">
         <h2 class="text-xl font-semibold tracking-tight text-foreground">
           The products
         </h2>
         <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-          The same radar data can be presented in different ways. Pick one from the
+          The same radar data, shown four ways. Pick one from the
           <span class="font-mono text-foreground">Product</span> menu at the bottom of the map.
-          The current one is highlighted below.
+          The one you’re viewing is highlighted.
         </p>
 
         <div class="mt-8 grid gap-4 md:grid-cols-2">
           <div
-            v-for="g in grouped"
-            :key="g.label"
+            v-for="g in productGroups"
+            :key="g.id"
             class="rounded-2xl border border-border/60 bg-card/60 p-5"
           >
-            <h3 class="text-sm font-semibold text-foreground">
-              {{ g.label }}
-            </h3>
-            <p class="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-              {{ groupNames[g.items[0]!.group] }}
-            </p>
-            <ul class="mt-4 space-y-1.5">
+            <div class="flex items-center gap-3">
+              <span class="flex size-10 shrink-0 items-center justify-center rounded-xl bg-foreground/10 text-foreground ring-1 ring-border/60">
+                <component :is="g.icon" class="size-5" aria-hidden="true" />
+              </span>
+              <div>
+                <h3 class="text-sm font-semibold text-foreground">
+                  {{ g.title }}
+                </h3>
+                <p class="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
+                  {{ g.about }}
+                </p>
+              </div>
+            </div>
+            <ul class="mt-5 space-y-1.5">
               <li
-                v-for="p in g.items"
-                :key="p.code"
+                v-for="r in g.rows"
+                :key="r.label"
                 class="flex items-start gap-2.5 text-[13px]"
-                :class="p.code === current.code ? 'text-foreground' : 'text-muted-foreground'"
+                :class="(r.codes as readonly string[]).includes(current.code) ? 'text-foreground' : 'text-muted-foreground'"
               >
-                <span
-                  class="mt-[3px] font-mono text-[11px] tabular-nums"
-                  :class="p.code === current.code
-                    ? 'rounded bg-foreground/10 px-1.5 py-0.5 font-semibold text-foreground'
-                    : 'w-[4.5rem] shrink-0'"
-                >{{ p.code }}</span>
-                <span class="leading-relaxed">{{ p.summary }}</span>
+                <span class="mt-[3px] w-[7.25rem] shrink-0 font-mono text-[11px] tabular-nums">
+                  <span
+                    :class="(r.codes as readonly string[]).includes(current.code)
+                      ? 'rounded bg-foreground/10 px-1.5 py-0.5 font-semibold text-foreground'
+                      : ''"
+                  >{{ r.label }}</span>
+                </span>
+                <span class="leading-relaxed">{{ r.text }}</span>
               </li>
             </ul>
+            <p
+              v-if="'note' in g"
+              class="mt-4 border-t border-border/40 pt-3 text-xs text-muted-foreground"
+            >
+              {{ g.note }}
+            </p>
           </div>
         </div>
       </div>
 
-      <!-- Using the map -->
+      <!-- 4. How do I use it? -->
       <div class="mt-16">
         <h2 class="text-xl font-semibold tracking-tight text-foreground">
           Using the map
         </h2>
         <div class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div
-            v-for="tip in [
-              { t: 'Play the last hour', d: 'The scrubber runs the previous hour frame by frame. Stations scan on their own schedules, so each one is matched to the closest observation in time.' },
-              { t: 'Go back further', d: 'Switch to Archive and pick a date and a window. The archive covers the last 48 hours, so yesterday’s rain is still there.' },
-              { t: 'Slicing the atmosphere', d: 'Turn on VCUT, then tap two points. You get a vertical cross-section of the storm between them — height against reflectivity.' },
-              { t: 'Rain at a point', d: 'Alt-click any spot on the map to see that exact location’s reflectivity through the day, for the selected station.' },
-            ]"
+            v-for="tip in tips"
             :key="tip.t"
             class="rounded-2xl border border-border/60 bg-card/60 p-5"
           >
-            <h3 class="text-sm font-semibold text-foreground">
+            <span class="flex size-9 items-center justify-center rounded-xl bg-foreground/10 text-foreground ring-1 ring-border/60">
+              <component :is="tip.icon" class="size-[18px]" aria-hidden="true" />
+            </span>
+            <h3 class="mt-3 text-sm font-semibold text-foreground">
               {{ tip.t }}
             </h3>
             <p class="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
@@ -342,23 +287,88 @@ const groupNames = computed(() => {
         </div>
       </div>
 
-      <!-- FAQ. Same data as the FAQPage JSON-LD in the page head (~/lib/seo). -->
+      <!-- 5. Where does it come from? -->
       <div class="mt-16">
         <h2 class="text-xl font-semibold tracking-tight text-foreground">
-          Frequently asked questions
+          Where the data comes from
         </h2>
-        <div class="mt-6 grid gap-4 md:grid-cols-2">
-          <div
-            v-for="item in FAQ"
-            :key="item.q"
+        <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted-foreground">
+          Nothing is drawn from guesswork. Every pixel on screen comes from an image BMKG has
+          already published.
+        </p>
+
+        <ol class="mt-8 grid gap-4 sm:grid-cols-3">
+          <li
+            v-for="(step, i) in steps"
+            :key="step.t"
             class="rounded-2xl border border-border/60 bg-card/60 p-5"
           >
-            <h3 class="text-sm font-semibold text-foreground">
-              {{ item.q }}
+            <div class="flex size-7 items-center justify-center rounded-full bg-foreground/10 font-mono text-xs font-semibold text-foreground">
+              {{ i + 1 }}
+            </div>
+            <h3 class="mt-3 text-sm font-semibold text-foreground">
+              {{ step.t }}
             </h3>
             <p class="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-              {{ item.a }}
+              {{ step.d }}
             </p>
+          </li>
+        </ol>
+
+        <!-- Real BMKG radar stations & hardware -->
+        <div class="mt-8 grid gap-4 sm:grid-cols-3">
+          <div class="group overflow-hidden rounded-2xl border border-border/60 bg-card/60 transition-colors hover:border-border">
+            <div class="aspect-[4/3] overflow-hidden bg-muted/40">
+              <img
+                src="/images/radar-tower-station.jpeg"
+                width="495"
+                height="619"
+                alt="BMKG weather radar station tower with protective radome"
+                class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                loading="lazy"
+                decoding="async"
+              >
+            </div>
+            <div class="p-3.5">
+              <p class="text-xs font-semibold text-foreground">Fixed Radar Tower</p>
+              <p class="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">Permanent BMKG observation tower equipped with a weather radome.</p>
+            </div>
+          </div>
+
+          <div class="group overflow-hidden rounded-2xl border border-border/60 bg-card/60 transition-colors hover:border-border">
+            <div class="aspect-[4/3] overflow-hidden bg-muted/40">
+              <img
+                src="/images/radar-dish-scanning.jpeg"
+                width="516"
+                height="387"
+                alt="Doppler dual-dish radar antenna mechanism scanning the sky"
+                class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                loading="lazy"
+                decoding="async"
+              >
+            </div>
+            <div class="p-3.5">
+              <p class="text-xs font-semibold text-foreground">Doppler Scanner</p>
+              <p class="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">Dual-dish rotating beam antenna inside the radome measuring radial velocity.</p>
+            </div>
+          </div>
+
+          <div class="group overflow-hidden rounded-2xl border border-border/60 bg-card/60 transition-colors hover:border-border">
+            <div class="aspect-[4/3] overflow-hidden bg-muted/40">
+              <img
+                src="/images/radar-mcrc-mobile.webp"
+                width="1200"
+                height="2133"
+                alt="MCRC Mobil Cuaca Respon Cepat - BMKG mobile weather radar truck"
+                class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                loading="lazy"
+                decoding="async"
+              >
+            </div>
+            <div class="p-3.5">
+              <p class="text-xs font-semibold text-foreground">MCRC Mobile Unit</p>
+              <p class="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">Mobil Cuaca Respon Cepat deployed for emergency and targeted field monitoring.</p>
+            </div>
           </div>
         </div>
       </div>

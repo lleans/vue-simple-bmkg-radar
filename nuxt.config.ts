@@ -54,7 +54,7 @@ export default defineNuxtConfig({
         { rel: 'manifest', href: '/manifest.webmanifest' },
       ],
       script: [
-        // Structured data (WebSite, WebApplication, Dataset, FAQPage).
+        // Structured data (WebSite, WebApplication, Dataset).
         { type: 'application/ld+json', innerHTML: jsonLdScript(), tagPriority: 'low' },
       ],
     },
