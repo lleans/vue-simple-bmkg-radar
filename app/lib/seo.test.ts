@@ -5,7 +5,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import {
-  FAQ,
   OG_IMAGE_URL,
   SITE_DESCRIPTION,
   SITE_TITLE,
@@ -32,34 +31,18 @@ describe('site constants', () => {
   })
 })
 
-describe('FAQ', () => {
-  it('has unique, non-empty questions and answers', () => {
-    expect(FAQ.length).toBeGreaterThan(0)
-    expect(new Set(FAQ.map(f => f.q)).size).toBe(FAQ.length)
-    for (const f of FAQ) {
-      expect(f.q.trim()).not.toBe('')
-      expect(f.a.trim()).not.toBe('')
-    }
-  })
-})
-
 describe('JSON-LD', () => {
   const graph = buildJsonLd()['@graph']
   const byType = (t: string) => graph.find(n => n['@type'] === t)
 
-  it('contains the four expected nodes', () => {
-    expect(graph.map(n => n['@type']).sort()).toEqual(['Dataset', 'FAQPage', 'WebApplication', 'WebSite'])
+  it('contains the three expected nodes', () => {
+    expect(graph.map(n => n['@type']).sort()).toEqual(['Dataset', 'WebApplication', 'WebSite'])
   })
 
   it('serialises to valid JSON that cannot close the script tag', () => {
     const text = jsonLdScript()
     expect(text).not.toContain('<')
     expect(JSON.parse(text)['@graph']).toHaveLength(graph.length)
-  })
-
-  it('mirrors the visible FAQ exactly', () => {
-    const entities = byType('FAQPage')!.mainEntity as { name: string, acceptedAnswer: { text: string } }[]
-    expect(entities.map(e => [e.name, e.acceptedAnswer.text])).toEqual(FAQ.map(f => [f.q, f.a]))
   })
 
   it('credits BMKG as the data creator and links the app to the dataset', () => {

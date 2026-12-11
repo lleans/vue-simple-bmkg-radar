@@ -79,7 +79,7 @@ app/
   components/RadarMap.vue  map, station overlays, timeline, and playback
   components/Radar*.vue    legend, product and station pickers, status chip, About section
   composables/             radar API, archive, timeline, canvas overlay, product catalog
-  lib/seo.ts               canonical URL, title, description, FAQ and JSON-LD (SEO source of truth)
+  lib/seo.ts               canonical URL, title, description and JSON-LD (SEO source of truth)
   assets/css/main.css      Tailwind v4 entry and theme tokens
 docs/DARMA_RADAR_API.md    radar API reference
 public/images/             static images used by the About section
@@ -90,7 +90,7 @@ public/                    robots.txt, sitemap.xml, llms.txt, manifest.webmanife
 
 Everything a search or AI engine reads is generated at build time, so it is in the static HTML.
 
-- `app/lib/seo.ts` holds the canonical URL, title, description, the FAQ shown in the About section and the JSON-LD (`WebSite`, `WebApplication`, `Dataset`, `FAQPage`). `nuxt.config.ts` turns it into the head tags (canonical, Open Graph, Twitter).
+- `app/lib/seo.ts` holds the canonical URL, title, description and the JSON-LD (`WebSite`, `WebApplication`, `Dataset`). `nuxt.config.ts` turns it into the head tags (canonical, Open Graph, Twitter).
 - `public/robots.txt`, `sitemap.xml` and `llms.txt` repeat the site URL. If the domain changes, update `SITE_URL` in `app/lib/seo.ts` and those three files; `npm test` fails if they disagree.
 - `public/og-image.png` is the 1200×630 link-preview image. Replace the file to change it.
 - The sitemap lists one URL, so add an entry if the site ever gets a second page.
