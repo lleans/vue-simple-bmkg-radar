@@ -2,6 +2,7 @@
   "name": "simple-radar-bmkg-proxy",
   "type": "module",
   "private": true,
+  "packageManager": "npm@10.9.9",
   "scripts": {
     "dev": "nuxt dev",
     "build": "nuxt generate",

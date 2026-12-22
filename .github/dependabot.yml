@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # One PR for all minor/patch bumps, so auto-merges don't collide.
+    # The npm version Dependabot uses comes from "packageManager" in package.json.
+    groups:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
