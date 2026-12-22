@@ -1,9 +1,9 @@
-// Wraps `/api/archive/{station}?product=...&start=YYYYMMDDHHmm&end=...`.
-// Frames come back ordered oldest -> newest and share the live `RadarFrame`
-// shape, so the existing timeline + image cache keep working.
+// Wraps `/api/archive/{station}?product=...&start=YYYYMMDDHHmm&end=...`, one
+// request per station for a single shared time window. Frames come back ordered
+// oldest -> newest and share the live `RadarFrame` shape.
 
 import type { Ref } from 'vue'
-import type { RadarFrame } from './useRadarApi'
+import type { ImageResolution, RadarFrame } from './useRadarApi'
 import { useRadarApi } from './useRadarApi'
 import { withRetry } from './useRadarFetch'
 import { archiveResolution, archiveWindow } from '~/lib/archiveWindow'
@@ -11,7 +11,7 @@ import { withCorsReadableFrame } from '~/lib/radarFrameUrl'
 
 interface ArchiveEnvelope {
   ok: boolean
-  data?: { station: string, product: string, start_utc: string, end_utc: string, frames: RadarFrame[] }
+  data?: { frames: RadarFrame[] }
   error?: string
   message?: string
 }
@@ -25,135 +25,177 @@ const RANGE_HOURS: Record<RangeOption, number> = { '1h': 1, '6h': 6, '24h': 24 }
 const ARCHIVE_ATTEMPTS = 4
 const ARCHIVE_RETRY_MS = 1000
 
-// Shared by every caller (the map and the time-range bar), so the newest request
-// supersedes the others whoever made it. Requests only happen in the browser.
-let inflight: AbortController | null = null
-let latestToken = 0
+// The proxy drops bursts, and allows 30 archive requests a minute.
+const PARALLEL_REQUESTS = 3
+
+interface ArchiveWindow { startMs: number, endMs: number }
+interface Job { key: string, url: string }
+
+// Shared by every caller (the map and the time-range bar). Requests only happen
+// in the browser.
+let queue: Job[] = []
+const running = new Map<string, { ac: AbortController, done: Promise<void> }>()
+
+function compact(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 12)
+}
 
 export const useRadarArchive = () => {
-  const { base, product: productRef, resolution, stations } = useRadarApi()
+  const { base, product: productRef, stations } = useRadarApi()
 
-  const stationId = useState<string | null>('radar:archive:station', () => null)
+  const stationIds = useState<string[]>('radar:archive:stations', () => [])
   const range = useState<RangeOption>('radar:archive:range', () => '1h')
-  // `now` is captured each time the user changes the range so the window
-  // stays anchored to the latest frame we asked for. We keep the same
-  // endUtc across re-picks for stability.
-  const endUtc = useState<string | null>('radar:archive:endUtc', () => null)
-  const frames = useState<RadarFrame[]>('radar:archive:frames', () => [])
-  const loading = useState<boolean>('radar:archive:loading', () => false)
-  const error = useState<string | null>('radar:archive:error', () => null)
-  const lastFetchKey = useState<string | null>('radar:archive:key', () => null)
+  // Fixed when first loaded, so that panning shows the same moment elsewhere.
+  const timeWindow = useState<ArchiveWindow | null>('radar:archive:window', () => null)
+  const size = useState<ImageResolution | null>('radar:archive:size', () => null)
+  const code = useState<string | null>('radar:archive:product', () => null)
+  const lists = useState<Record<string, RadarFrame[]>>('radar:archive:lists', () => ({}))
+  const failed = useState<Record<string, true>>('radar:archive:failed', () => ({}))
 
-  function compact(date: Date): string {
-    return `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}${String(date.getUTCDate()).padStart(2, '0')}${String(date.getUTCHours()).padStart(2, '0')}${String(date.getUTCMinutes()).padStart(2, '0')}`
+  function keyOf(station: string): string {
+    const w = timeWindow.value
+    return `${station}:${code.value}:${size.value}:${w?.startMs}:${w?.endMs}`
   }
 
-  function parseUtcMinute(s: string | null): Date | null {
-    if (!s || s.length < 12) return null
-    const y = +s.slice(0, 4)
-    const m = +s.slice(4, 6) - 1
-    const d = +s.slice(6, 8)
-    const h = +s.slice(8, 10)
-    const n = +s.slice(10, 12)
-    const date = new Date(Date.UTC(y, m, d, h, n))
-    return Number.isNaN(date.getTime()) ? null : date
-  }
+  const framesByStation = computed(() => {
+    const out: Record<string, RadarFrame[]> = {}
+    for (const id of stationIds.value) {
+      const frames = lists.value[keyOf(id)]
+      if (frames) out[id] = frames
+    }
+    return out
+  })
+  const failedCount = computed(() => stationIds.value.filter(id => failed.value[keyOf(id)]).length)
+  const loading = computed(() =>
+    !!timeWindow.value && stationIds.value.some(id => !lists.value[keyOf(id)] && !failed.value[keyOf(id)]),
+  )
+  const error = computed(() => {
+    const total = stationIds.value.length
+    if (!failedCount.value) return null
+    return failedCount.value === total
+      ? 'Couldn’t load the archive.'
+      : `Couldn’t load ${failedCount.value} of ${total} stations.`
+  })
+  // True once every station answered and none had a frame.
+  const empty = computed(() =>
+    !!stationIds.value.length && stationIds.value.every(id => lists.value[keyOf(id)]?.length === 0),
+  )
+  const endUtc = computed(() => (timeWindow.value ? compact(timeWindow.value.endMs) : null))
 
-  async function setStation(id: string | null) {
-    stationId.value = id
-    if (id) await fetch()
-  }
-
-  async function setRange(option: RangeOption) {
-    range.value = option
-    await fetch()
-  }
-
-  async function shift(minutes: number) {
-    const endsAt = parseUtcMinute(endUtc.value) ?? new Date()
-    endsAt.setUTCMinutes(endsAt.getUTCMinutes() + minutes)
-    endUtc.value = compact(endsAt)
-    await fetch()
-  }
-
-  async function goToNow() {
-    endUtc.value = null
-    await fetch()
-  }
-
-  async function fetch() {
-    if (!stationId.value) return
-    inflight?.abort()
+  function start({ key, url }: Job) {
     const ac = new AbortController()
-    inflight = ac
-    // Every call gets a token; only the newest one may write state. Without
-    // it, the aborted request's catch block could clear the frames that the
-    // newer request had already stored.
-    const token = ++latestToken
-    const station = stationId.value
-    const code = productRef.value
-    const size = archiveResolution(resolution.value)
-    const now = Date.now()
-    const { startMs, endMs } = archiveWindow(RANGE_HOURS[range.value], parseUtcMinute(endUtc.value)?.getTime() ?? now, now)
-    const end = new Date(endMs)
-    const startCompact = compact(new Date(startMs))
-    const endCompact = compact(end)
-    const key = `${station}:${code}:${size}:${startCompact}:${endCompact}`
-    if (key === lastFetchKey.value && frames.value.length) {
-      loading.value = false
-      error.value = null
-      return
+    const request = async () => {
+      try {
+        const res = await withRetry(
+          () => $fetch<ArchiveEnvelope>(url, { signal: ac.signal, retry: false }),
+          { signal: ac.signal, attempts: ARCHIVE_ATTEMPTS, baseDelayMs: ARCHIVE_RETRY_MS },
+        )
+        if (ac.signal.aborted) return
+        if (!res.ok) throw new Error(res.message ?? res.error ?? 'archive request failed')
+        lists.value = { ...lists.value, [key]: (res.data?.frames ?? []).map(withCorsReadableFrame) }
+      } catch {
+        if (ac.signal.aborted) return
+        failed.value = { ...failed.value, [key]: true }
+      } finally {
+        // An aborted request is already gone, and its key may be running again.
+        if (running.get(key)?.ac === ac) {
+          running.delete(key)
+          pump()
+        }
+      }
     }
-    loading.value = true
-    error.value = null
-    try {
-      const params = new URLSearchParams({ product: code, start: startCompact, end: endCompact, resolution: size })
-      const res = await withRetry(
-        () => $fetch<ArchiveEnvelope>(`${base}/api/archive/${station}?${params}`, { signal: ac.signal, retry: false }),
-        { signal: ac.signal, attempts: ARCHIVE_ATTEMPTS, baseDelayMs: ARCHIVE_RETRY_MS },
-      )
-      // A newer request superseded this one: drop the result entirely.
-      if (token !== latestToken) return
-      if (!res.ok) throw new Error(res.message ?? res.error ?? 'archive request failed')
-      const data = res.data
-      endUtc.value = (data?.end_utc ?? end.toISOString()).replace(/[-:]/g, '').slice(0, 12)
-      frames.value = (data?.frames ?? []).map(withCorsReadableFrame)
-      lastFetchKey.value = key
-    } catch {
-      // A superseded request must never touch state, otherwise its catch
-      // would clear frames the newer request already stored.
-      if (token !== latestToken) return
-      error.value = 'Couldn’t load the archive.'
-      frames.value = []
-    } finally {
-      if (token === latestToken) loading.value = false
-      if (inflight === ac) inflight = null
+    const entry = { ac, done: Promise.resolve() }
+    running.set(key, entry)
+    entry.done = request()
+  }
+
+  function pump() {
+    while (running.size < PARALLEL_REQUESTS && queue.length) start(queue.shift()!)
+  }
+
+  // Requests what is shown and not yet loaded; drops everything else.
+  async function load() {
+    const w = timeWindow.value
+    if (!w) return
+    const wanted = stationIds.value.map(id => ({
+      key: keyOf(id),
+      url: `${base}/api/archive/${id}?${new URLSearchParams({ product: code.value!, start: compact(w.startMs), end: compact(w.endMs), resolution: size.value! })}`,
+    }))
+    const keys = new Set(wanted.map(j => j.key))
+    for (const [key, { ac }] of running) {
+      if (keys.has(key)) continue
+      running.delete(key)
+      ac.abort()
     }
+    queue = wanted.filter(j => !lists.value[j.key] && !failed.value[j.key] && !running.has(j.key))
+    pump()
+    while (running.size) await Promise.race([...running.values()].map(r => r.done))
+  }
+
+  /** Moves the window, keeping it inside what the proxy serves. */
+  function placeWindow(endsAtMs: number) {
+    const next = archiveWindow(RANGE_HOURS[range.value], endsAtMs, Date.now())
+    if (next.startMs !== timeWindow.value?.startMs || next.endMs !== timeWindow.value.endMs) timeWindow.value = next
+  }
+
+  function setStations(ids: string[], resolution: ImageResolution) {
+    stationIds.value = ids
+    size.value = archiveResolution(resolution)
+    code.value = productRef.value
+    if (ids.length) placeWindow(timeWindow.value?.endMs ?? Date.now())
+    return load()
+  }
+
+  function setRange(option: RangeOption) {
+    range.value = option
+    if (timeWindow.value) placeWindow(timeWindow.value.endMs)
+    return load()
+  }
+
+  function shift(minutes: number) {
+    placeWindow((timeWindow.value?.endMs ?? Date.now()) + minutes * 60_000)
+    return load()
+  }
+
+  function goToNow() {
+    placeWindow(Date.now())
+    return load()
+  }
+
+  function retry() {
+    failed.value = {}
+    return load()
   }
 
   function clear() {
-    latestToken++
-    inflight?.abort()
-    loading.value = false
-    frames.value = []
-    endUtc.value = null
-    lastFetchKey.value = null
-    error.value = null
+    for (const { ac } of running.values()) ac.abort()
+    running.clear()
+    queue = []
+    stationIds.value = []
+    timeWindow.value = null
+    size.value = null
+    code.value = null
+    lists.value = {}
+    failed.value = {}
   }
 
   return {
-    stationId: stationId as Ref<string | null>,
+    stationIds: stationIds as Ref<string[]>,
     range: range as Ref<RangeOption>,
-    endUtc: endUtc as Ref<string | null>,
-    frames: frames as Ref<RadarFrame[]>,
-    loading: loading as Ref<boolean>,
-    error: error as Ref<string | null>,
+    window: timeWindow as Ref<ArchiveWindow | null>,
+    size: size as Ref<ImageResolution | null>,
+    endUtc,
+    framesByStation,
+    failedCount,
+    loading,
+    error,
+    empty,
     stations,
-    setStation,
+    setStations,
     setRange,
     shift,
     goToNow,
-    fetch,
+    retry,
     clear,
   }
 }
