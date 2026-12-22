@@ -1,6 +1,6 @@
 // Request rules of the archive viewer, kept pure so they can be unit tested.
 
-import type { ImageResolution } from '~/composables/useRadarApi'
+import type { ImageResolution, RadarFrame } from '~/composables/useRadarApi'
 
 // The proxy only serves the last 48 hours and checks that when the request
 // arrives, so the oldest start stays a little inside the limit.
@@ -26,4 +26,28 @@ export function archiveWindow(hours: number, endsAtMs: number, nowMs: number): {
  */
 export function archiveResolution(resolution: ImageResolution): ImageResolution {
   return resolution === 'full' ? 'high' : resolution
+}
+
+const TICK_MS = 5 * 60_000
+// Stations scan every 5 to 10 minutes: older than this is a gap in the data,
+// and a tick just before the first scan of the window may still show it.
+const FRAME_MAX_AGE_MS = 30 * 60_000
+const FIRST_FRAME_LEAD_MS = 10 * 60_000
+
+/** The seek bar steps of a window: every 5 minutes, ending on its end. */
+export function archiveTicks(startMs: number, endMs: number): number[] {
+  const count = Math.floor((endMs - startMs) / TICK_MS)
+  return Array.from({ length: count + 1 }, (_, i) => endMs - (count - i) * TICK_MS)
+}
+
+/** A station's frame at a tick. `frames` are ordered oldest first. */
+export function archiveFrameAt(frames: readonly RadarFrame[], tickMs: number): RadarFrame | null {
+  let chosen: RadarFrame | null = null
+  for (const f of frames) {
+    if (Date.parse(f.time_utc) > tickMs) break
+    chosen = f
+  }
+  if (chosen) return tickMs - Date.parse(chosen.time_utc) <= FRAME_MAX_AGE_MS ? chosen : null
+  const first = frames[0]
+  return first && Date.parse(first.time_utc) - tickMs <= FIRST_FRAME_LEAD_MS ? first : null
 }

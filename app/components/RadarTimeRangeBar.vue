@@ -15,8 +15,13 @@ const ranges: { value: RangeOption, label: string, hours: number }[] = [
   { value: '24h', label: '24 h', hours: 24 },
 ]
 
-// The archive holds one station at a time, so say which.
-const stationName = computed(() => archive.stations.value.find(s => s.id === archive.stationId.value)?.name)
+// The archive holds a few stations, so say which: the one nearest the middle of
+// the map and how many more.
+const stationName = computed(() => {
+  const [first, ...rest] = archive.stationIds.value
+  const name = archive.stations.value.find(s => s.id === first)?.name
+  return name && rest.length ? `${name} +${rest.length}` : name
+})
 
 const startUtcMs = computed(() => {
   const end = parseCompact(archive.endUtc.value) ?? new Date()
@@ -106,9 +111,9 @@ const dateInput = computed({
       <span v-if="archive.loading.value" role="status" class="shrink-0 text-foreground/70">Loading…</span>
       <template v-else-if="archive.error.value">
         <span role="alert" class="shrink-0 text-destructive">{{ archive.error.value }}</span>
-        <button type="button" class="shrink-0 rounded-full border border-border/60 px-1.5 py-0.5 hover:bg-foreground/10" @click="archive.fetch()">Retry</button>
+        <button type="button" class="shrink-0 rounded-full border border-border/60 px-1.5 py-0.5 hover:bg-foreground/10" @click="archive.retry()">Retry</button>
       </template>
-      <span v-else-if="archive.stationId.value && !archive.frames.value.length" role="status" class="shrink-0 text-foreground/70">No frames</span>
+      <span v-else-if="archive.empty.value" role="status" class="shrink-0 text-foreground/70">No frames</span>
       <div class="flex shrink-0 items-center gap-0.5">
         <button type="button" aria-label="Step 1 hour earlier" class="rounded-full border border-border/60 px-1.5 py-0.5 text-[10px] hover:bg-foreground/10" @click="archive.shift(-60)">−1h</button>
         <button type="button" aria-label="Step 1 hour later" class="rounded-full border border-border/60 px-1.5 py-0.5 text-[10px] hover:bg-foreground/10" @click="archive.shift(60)">+1h</button>

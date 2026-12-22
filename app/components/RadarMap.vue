@@ -65,14 +65,15 @@ import { createDebouncer, frameForVcut, pickVcutTime } from '~/lib/vcutTime'
 import { POLL_BATCH_MAX, pollBatch, staleIds } from '~/lib/radarPoll'
 import { useRadarArchive } from '~/composables/useRadarArchive'
 import { createImageQueue } from '~/lib/imageQueue'
-import { archiveResolution } from '~/lib/archiveWindow'
+import { archiveStationIds } from '~/lib/archiveStations'
+import { archiveFrameAt, archiveResolution, archiveTicks } from '~/lib/archiveWindow'
 import { RADAR_SCALES, radarProductInfo } from '~/composables/radarProducts'
 import { mosaicIndexEdge, mosaicPaletteFor, productHasAnnotations } from '~/lib/radarMosaic'
 import { useRadarTimeline } from '~/composables/useRadarTimeline'
 import { getCachedLocation, lookupUserLocation, inCoverage } from '~/composables/useUserLocation'
 import type { UserLocation } from '~/composables/useUserLocation'
 import RadarStationPicker from '~/components/RadarStationPicker.vue'
-import { geoDistanceKm, nearestPoint, STATION_RADIUS_KM } from '~/lib/geo'
+import { geoDistanceKm, STATION_RADIUS_KM } from '~/lib/geo'
 import { createBitmapScaler, useRadarCanvasOverlay, BITMAP_DEFAULT_EDGE, type RadarOverlayStation } from '~/composables/useRadarCanvasOverlay'
 import { HoverCardRoot, HoverCardContent, HoverCardPortal, HoverCardTrigger } from 'reka-ui'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '~/components/ui/dialog'
@@ -892,18 +893,14 @@ const vcutRerun = createDebouncer(() => {
   void requestVcut(vcutStart.value, vcutEnd.value)
 })
 
-// The frame the seekbar shows, for the radar of the cut. In archive mode the
-// timeline's frame list (framesRef) is the archive window, and those frames
-// belong to the archive anchor station only, so a cut anchored to another
-// radar has no frame here and falls back. In live mode framesRef is the
-// synthesized 5-minute window that every station is sampled against, so the
-// playhead applies to any radar and warmVisible() already loads that frame for
-// each station.
+// The frame the seekbar shows, for the radar of the cut. In archive mode that is
+// the radar's own frame at the tick; a radar that is not loaded has none and
+// falls back. In live mode framesRef is the synthesized 5-minute window that
+// every station is sampled against, so the playhead applies to any radar and
+// warmVisible() already loads that frame for each station.
 function vcutFrameFor(stationId: string): RadarFrame | null {
-  const sameStation = mode.value === 'archive'
-    ? stationId === (selectedStationId.value ?? archive.stationId.value)
-    : true
-  return frameForVcut(framesRef.value, frameIdx.value, sameStation)
+  if (mode.value === 'archive') return targetFrameFor(stationId, frameIdx.value)
+  return frameForVcut(framesRef.value, frameIdx.value, true)
 }
 
 async function requestVcut(start: [number, number], end: [number, number]) {
@@ -1416,6 +1413,13 @@ function loadImage(url: string): CacheEntry | null {
 function protectedUrls(): Set<string> {
   const keep = new Set<string>()
   for (const id of visibleIds.value) {
+    if (mode.value === 'archive') {
+      for (let off = 0; off <= WARM_AHEAD; off++) {
+        const url = targetFrameFor(id, frameIdx.value + off)?.url
+        if (url) keep.add(url)
+      }
+      continue
+    }
     const p = productsByStation.value[id]
     const n = p?.last_hour.length ?? 0
     for (let off = 0; n > 0 && off <= WARM_AHEAD; off++) {
@@ -1702,11 +1706,16 @@ const liveFramesRef = computed<RadarFrame[]>(() => {
   return frames
 })
 
-// The timeline runs off either the live one-hour feed or the archive window
-// picked via RadarTimeRangeBar. In archive mode the picker's frames are used
-// directly, so warm-ahead / cache / image dedup logic stays the same.
+// In archive mode the clock is the same kind of 5-minute grid, over the window
+// picked via RadarTimeRangeBar. It does not depend on which stations are loaded,
+// so panning keeps the seek bar on the same moment.
+const archiveTickFrames = computed<RadarFrame[]>(() => {
+  const w = archive.window.value
+  if (!w) return []
+  return archiveTicks(w.startMs, w.endMs).map(t => ({ url: '', time_utc: new Date(t).toISOString(), forecast_offset_minutes: null }))
+})
 const framesRef = computed<RadarFrame[]>(() =>
-  mode.value === 'archive' ? archive.frames.value : liveFramesRef.value,
+  mode.value === 'archive' ? archiveTickFrames.value : liveFramesRef.value,
 )
 
 const { idx: frameIdx, playing, currentFrame, play, pause, seek, speed, setSpeed, hold } =
@@ -1805,29 +1814,47 @@ watch(frameIdx, () => {
 
 // A line drawn in one mode/archive window does not belong to the next one, so
 // a pending re-run is dropped rather than fired against the new frame list.
-watch([mode, () => archive.frames.value], () => {
+watch([mode, () => archive.window.value], () => {
   vcutRerun.cancel()
 })
 
+// The archive follows the view: zoomed in it shows the stations nearest the
+// middle of the map, zoomed out it keeps the ones it has (lib/archiveStations).
+function showArchive() {
+  if (mode.value !== 'archive' || !map) return
+  const zoom = map.getZoom()
+  const centre = map.getCenter()
+  const ids = archiveStationIds({
+    stations: stations.value,
+    visibleIds: visibleIds.value,
+    center: { lat: centre.lat, lon: centre.lng },
+    zoom,
+    minZoom: LOCAL_ZOOM,
+    selected: selectedStationId.value,
+    previous: archive.stationIds.value,
+  })
+  // Zoomed out, the image size stays: a new one would fetch everything again.
+  const size = zoom >= LOCAL_ZOOM ? resolution.value : archive.size.value ?? resolution.value
+  void archive.setStations(ids, size)
+}
+// Waits for the map to settle: every new station costs a request.
+const ARCHIVE_SETTLE_MS = 600
+const archiveSettle = createDebouncer(showArchive, ARCHIVE_SETTLE_MS)
+
 // Mode change re-keys the timeline so the playhead jumps to the first
-// frame of the new source. Switching to archive uses the picked station
-// (or the one nearest the middle of the map) as the anchor.
+// frame of the new source.
 watch(mode, (next) => {
   if (next === 'archive') {
-    const centre = map?.getCenter()
-    const id = selectedStationId.value
-      ?? (centre ? nearestPoint(stations.value, centre.lng, centre.lat)?.id : null)
-      ?? null
-    if (id) void archive.setStation(id)
+    showArchive()
   } else {
+    archiveSettle.cancel()
     archive.clear()
   }
   seek(0)
 })
-// Product, station and image size changes refetch the picked archive window.
-watch([() => product.value, () => selectedStationId.value, () => archiveResolution(resolution.value)], ([, station]) => {
-  const id = station ?? archive.stationId.value
-  if (mode.value === 'archive' && id) void archive.setStation(id)
+watch([product, selectedStationId], showArchive)
+watch([visibleIds, () => archiveResolution(resolution.value)], () => {
+  if (mode.value === 'archive') archiveSettle.schedule()
 })
 
 // Any interaction with the map (drag, zoom, wheel, touch, keys) freezes the
@@ -1908,6 +1935,7 @@ const stationFrameCache = computed(() => {
 })
 
 function stationFrames(stationId: string): RadarFrame[] {
+  if (mode.value === 'archive') return archive.framesByStation.value[stationId] ?? []
   return stationFrameCache.value.get(stationId) ?? []
 }
 
@@ -1934,13 +1962,15 @@ function liveTickTime(index: number): number {
   return liveWindowEnd.value - LIVE_WINDOW_MS + index * LIVE_STEP_MS
 }
 
+// The clock time of a seek bar step.
+function tickTime(index: number): number {
+  return mode.value === 'archive' ? Date.parse(framesRef.value[index]?.time_utc ?? '') : liveTickTime(index)
+}
+
 function targetFrameFor(stationId: string, index: number): RadarFrame | null {
-  if (mode.value === 'archive') {
-    const anchor = selectedStationId.value ?? archive.stationId.value
-    if (stationId !== anchor) return null
-    return archive.frames.value[index] ?? null
-  }
-  return stationFrameAt(stationId, liveTickTime(index))
+  if (mode.value !== 'archive') return stationFrameAt(stationId, liveTickTime(index))
+  if (!framesRef.value[index]) return null
+  return archiveFrameAt(stationFrames(stationId), tickTime(index))
 }
 
 function warmVisible() {
@@ -1961,7 +1991,7 @@ function warmVisible() {
   // would treat it as on its way and never request it again.
   for (const url of queue.prioritize(wanted, u => !archiveUrls.has(u))) imageCache.delete(url)
 }
-watch([visibleIds, productsByStation, frameIdx, mode, () => archive.frames.value], warmVisible)
+watch([visibleIds, productsByStation, frameIdx, mode, () => archive.framesByStation.value], warmVisible)
 
 // Every visible station participates in the shared playback clock. Each one
 // holds its latest upstream observation at-or-before that 5-minute tick; feeds
@@ -1980,19 +2010,12 @@ function frameFor(stationId: string): string | null {
   // Never blank the radar while its next frame is downloading (or after an
   // individual frame 404s). Hold the most recent decoded image at/before the
   // target timestamp; station feeds have uneven 5/8/10-minute scan cadences.
-  if (mode.value === 'live') {
-    const targetTime = liveTickTime(frameIdx.value)
-    const frames = stationFrames(stationId)
-    for (let i = frames.length - 1; i >= 0; i--) {
-      const f = frames[i]!
-      const t = frameTime(f)
-      if (t !== null && t <= targetTime && ready(f.url)) return f.url
-    }
-  } else {
-    for (let i = frameIdx.value - 1; i >= 0; i--) {
-      const f = archive.frames.value[i]
-      if (f?.url && ready(f.url)) return f.url
-    }
+  const targetTime = tickTime(frameIdx.value)
+  const frames = stationFrames(stationId)
+  for (let i = frames.length - 1; i >= 0; i--) {
+    const f = frames[i]!
+    const t = frameTime(f)
+    if (t !== null && t <= targetTime && ready(f.url)) return f.url
   }
   // First load: return the target so the request can start; the station gets
   // its dashed outline until a drawable bitmap is ready.
@@ -2026,9 +2049,11 @@ function stationFrameReady(stationId: string): boolean {
 // Per-station render flags, computed once per tick instead of re-running the
 // frame lookup for every station in the template on each render.
 const stationStatus = computed(() => {
-  const out: Record<string, { ready: boolean, noData: boolean }> = {}
+  // `idle`: a station the archive did not load, which is neither.
+  const out: Record<string, { ready: boolean, noData: boolean, idle: boolean }> = {}
   for (const s of visibleStations.value) {
-    out[s.id] = { ready: stationFrameReady(s.id), noData: stationHasNoData(s.id) }
+    const idle = mode.value === 'archive' && !archive.stationIds.value.includes(s.id)
+    out[s.id] = { ready: stationFrameReady(s.id), noData: !idle && stationHasNoData(s.id), idle }
   }
   return out
 })
@@ -2050,6 +2075,8 @@ function isStaleLive(stationId: string): boolean {
 }
 
 function stationHasNoData(stationId: string): boolean {
+  // An archive list still on its way (or failed) says nothing yet.
+  if (mode.value === 'archive' && !archive.framesByStation.value[stationId]) return false
   const target = targetFrameFor(stationId, frameIdx.value)
   if (!target?.url) return true
   if (/\/nodata\.png(?:$|\?)/i.test(target.url_original ?? target.url)) return true
@@ -2305,7 +2332,11 @@ function initMap(center: [number, number], zoom: number) {
   // `move` case a station kept rendering after it scrolled off-screen and only
   // corrected itself on release, which read as the radar lagging behind.
   map.on('move', () => scheduleVisibleUpdate())
-  map.on('moveend', () => scheduleVisibleUpdate(0))
+  map.on('moveend', () => {
+    scheduleVisibleUpdate(0)
+    // The nearest stations change with the centre even when the visible set does not.
+    if (mode.value === 'archive') archiveSettle.schedule()
+  })
   map.on('resize', () => { refreshProjections(true); scheduleVisibleUpdate(0); drawLightning() })
   // Animated moves (zoom buttons, flyTo) fire `move` continuously.
   map.on('move', () => hold())
@@ -2372,6 +2403,7 @@ onUnmounted(() => {
   }
   resizeObserver?.disconnect()
   resizeObserver = null
+  archiveSettle.cancel()
   vcutRerun.cancel()
   document.removeEventListener('visibilitychange', onTabVisibilityChange)
   if (radarPollTimer) clearInterval(radarPollTimer)
@@ -2977,7 +3009,7 @@ const tzAbbrev = computed(() => {
                the frame is still being fetched, and also while the station is
                hovered on the map or selected in the station picker. -->
           <div
-            v-if="(!stationStatus[s.id]?.ready && !stationStatus[s.id]?.noData) || hoveredId === s.id || selectedStationId === s.id"
+            v-if="(!stationStatus[s.id]?.ready && !stationStatus[s.id]?.noData && !stationStatus[s.id]?.idle) || hoveredId === s.id || selectedStationId === s.id"
             class="absolute inset-0 rounded-full border border-dashed border-foreground/30"
           />
           <!-- Hit area for hover. It is taller than the dot so the pointer can
