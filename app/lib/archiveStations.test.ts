@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { archiveStationIds } from './archiveStations'
+import { archiveStationIds, archiveZoomNotice } from './archiveStations'
 
 // Eight stations in a row going east from 106°E.
 const stations = Array.from({ length: 8 }, (_, i) => ({ id: `S${i}`, lat: -6, lon: 106 + i }))
@@ -37,5 +37,25 @@ describe('archiveStationIds', () => {
 
   it('shows only the picked station', () => {
     expect(archiveStationIds({ ...base, selected: 'S5', previous: ['S1'] })).toEqual(['S5'])
+  })
+})
+
+describe('archiveZoomNotice', () => {
+  const view = { zoom: 5, minZoom: 7, selected: null, shown: 6 }
+
+  it('says why no new stations load when zoomed out', () => {
+    expect(archiveZoomNotice(view)).toBe(
+      'Zoomed out, the archive keeps the same 6 stations. Zoom in to load the ones you are looking at: each station is a separate request, and the server allows only 30 a minute.',
+    )
+  })
+
+  it('counts a single station', () => {
+    expect(archiveZoomNotice({ ...view, shown: 1 })).toContain('the same 1 station.')
+  })
+
+  it('stays quiet when zoomed in, when one station is picked, or with nothing shown', () => {
+    expect(archiveZoomNotice({ ...view, zoom: 7 })).toBeNull()
+    expect(archiveZoomNotice({ ...view, selected: 'S1' })).toBeNull()
+    expect(archiveZoomNotice({ ...view, shown: 0 })).toBeNull()
   })
 })

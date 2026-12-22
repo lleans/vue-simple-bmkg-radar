@@ -36,3 +36,15 @@ export function archiveStationIds(view: {
     .map(s => s.id)
   return nearest.length ? nearest : previous
 }
+
+/** Why the archive is not following the view, or null when it is. */
+export function archiveZoomNotice(view: {
+  zoom: number
+  minZoom: number
+  selected: string | null
+  shown: number
+}): string | null {
+  const { zoom, minZoom, selected, shown } = view
+  if (selected || !shown || zoom >= minZoom) return null
+  return `Zoomed out, the archive keeps the same ${shown} station${shown === 1 ? '' : 's'}. Zoom in to load the ones you are looking at: each station is a separate request, and the server allows only 30 a minute.`
+}
