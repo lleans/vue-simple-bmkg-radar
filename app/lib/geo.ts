@@ -36,3 +36,17 @@ export function groupStationsByRange<T extends GeoPoint>(
   inRange.sort((a, b) => a.distKm - b.distKm)
   return { inRange, other }
 }
+
+/** The point closest to [lon, lat], or null when there are none. */
+export function nearestPoint<T extends GeoPoint>(points: readonly T[], lon: number, lat: number): T | null {
+  let best: T | null = null
+  let bestKm = Infinity
+  for (const p of points) {
+    const km = geoDistanceKm(lon, lat, p.lon, p.lat)
+    if (km < bestKm) {
+      best = p
+      bestKm = km
+    }
+  }
+  return best
+}
