@@ -65,7 +65,7 @@ import { createDebouncer, frameForVcut, pickVcutTime } from '~/lib/vcutTime'
 import { POLL_BATCH_MAX, pollBatch, staleIds } from '~/lib/radarPoll'
 import { useRadarArchive } from '~/composables/useRadarArchive'
 import { createImageQueue } from '~/lib/imageQueue'
-import { archiveStationIds } from '~/lib/archiveStations'
+import { archiveStationIds, archiveZoomNotice } from '~/lib/archiveStations'
 import { archiveFrameAt, archiveResolution, archiveTicks } from '~/lib/archiveWindow'
 import { RADAR_SCALES, radarProductInfo } from '~/composables/radarProducts'
 import { mosaicIndexEdge, mosaicPaletteFor, productHasAnnotations } from '~/lib/radarMosaic'
@@ -1818,11 +1818,28 @@ watch([mode, () => archive.window.value], () => {
   vcutRerun.cancel()
 })
 
+// Zoomed out the archive stops following the view, so say why. Closing the note
+// lasts until the next time the map is zoomed out.
+const mapZoom = ref(DEFAULT_VIEW.zoom)
+const zoomNotice = computed(() => mode.value !== 'archive'
+  ? null
+  : archiveZoomNotice({
+      zoom: mapZoom.value,
+      minZoom: LOCAL_ZOOM,
+      selected: selectedStationId.value,
+      shown: archive.stationIds.value.length,
+    }))
+const zoomNoticeClosed = ref(false)
+watch(() => zoomNotice.value === null, (gone) => {
+  if (gone) zoomNoticeClosed.value = false
+})
+
 // The archive follows the view: zoomed in it shows the stations nearest the
 // middle of the map, zoomed out it keeps the ones it has (lib/archiveStations).
 function showArchive() {
   if (mode.value !== 'archive' || !map) return
   const zoom = map.getZoom()
+  mapZoom.value = zoom
   const centre = map.getCenter()
   const ids = archiveStationIds({
     stations: stations.value,
@@ -2326,7 +2343,10 @@ function initMap(center: [number, number], zoom: number) {
   // Positions and the radar repaint follow every rendered frame, so they stay
   // in the same frame as the basemap (no rAF hop, no Vue update per frame).
   map.on('render', onRender)
-  map.on('zoom', () => { resolution.value = zoomToResolution(map!.getZoom()) })
+  map.on('zoom', () => {
+    mapZoom.value = map!.getZoom()
+    resolution.value = zoomToResolution(mapZoom.value)
+  })
   // Re-evaluate which stations are in view once a move settles.
   // Track the visible set *during* the pan as well as at the end. Without the
   // `move` case a station kept rendering after it scrolled off-screen and only
@@ -2615,6 +2635,18 @@ const tzAbbrev = computed(() => {
       >
         <div class="rounded-full border border-destructive/40 bg-card/90 px-3 py-1 text-xs text-destructive backdrop-blur-md">
           {{ stationsError }}
+        </div>
+      </div>
+    </Transition>
+
+    <Transition name="pill">
+      <div
+        v-if="zoomNotice && !zoomNoticeClosed && !vcutMode && !pointMode && !stationsLoading && !stationsError"
+        class="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center sm:inset-x-4 sm:top-4"
+      >
+        <div role="status" class="flex max-w-xl items-start gap-2 rounded-2xl border border-border/60 bg-card/90 px-3 py-2 text-xs shadow-lg backdrop-blur-md">
+          <span>{{ zoomNotice }}</span>
+          <button type="button" aria-label="Close this note" class="pointer-events-auto shrink-0 rounded-full px-1.5 text-muted-foreground hover:bg-foreground/10" @click="zoomNoticeClosed = true">×</button>
         </div>
       </div>
     </Transition>
