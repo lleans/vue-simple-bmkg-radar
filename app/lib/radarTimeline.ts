@@ -20,12 +20,8 @@
 // state, so the composable (composables/useRadarTimeline.ts) only owns the
 // timers and the listeners. See radarTimeline.test.ts for the rules.
 
-import { REST_REFRESH_MS } from './lightningLive'
-
 /** The tab-return refetch of frames and product times runs at most this often. */
 export const REFETCH_THROTTLE_MS = 60_000
-/** On tab return, lightning REST data older than this is refreshed. */
-export const LIGHTNING_STALE_MS = REST_REFRESH_MS
 
 /** The part of a frame this module reads. */
 export interface FrameTimed {
@@ -155,18 +151,6 @@ export function indexOfFrameTime(frames: readonly FrameTimed[], ms: number | nul
  */
 export function startIndexFor(frames: readonly FrameTimed[], lastViewedMs: number | null): number {
   return Math.max(0, indexOfFrameTime(frames, lastViewedMs))
-}
-
-/**
- * True when the lightning REST list is older than `maxAgeMs` (5 min by
- * default). Never fetched counts as stale.
- */
-export function shouldRefreshLightningOnReturn(
-  lastRestMs: number | null,
-  nowMs: number,
-  maxAgeMs: number = LIGHTNING_STALE_MS,
-): boolean {
-  return lastRestMs === null || nowMs - lastRestMs > maxAgeMs
 }
 
 // --- The pass state machine ------------------------------------------------

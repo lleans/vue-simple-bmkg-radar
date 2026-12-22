@@ -10,13 +10,12 @@ import {
   soundButtonVisible,
   takeSoundSlot,
 } from './lightningSound'
-import { socketKey, type LightningStrike, type SocketStrike } from './lightningLive'
+import { socketKey, type LightningStrike } from './lightningLive'
 
 const ARRIVED = Date.parse('2026-11-28T12:44:20Z')
 
-const STRIKE = (over: Partial<SocketStrike> = {}): LightningStrike => ({
+const STRIKE = (over: Partial<LightningStrike> = {}): LightningStrike => ({
   time_utc: new Date(ARRIVED).toISOString(),
-  arrival_ms: ARRIVED,
   lat: -6.1806,
   lon: 106.8117,
   current_ka: 18.674,
@@ -58,11 +57,11 @@ describe('pickNewStrikes', () => {
     expect(seenKeys).toHaveLength(1)
   })
 
-  it('does not sound for a re-sent strike even when its arrival time changed', () => {
-    // The display stamp is frozen by the socket window, but even a fresh stamp
-    // must not make a strike look new: the key is id + position + kA.
+  it('does not sound for a re-sent strike even when its time text changed', () => {
+    // The key is id + position + kA: a re-sent strike with another time stamp
+    // is still the same strike.
     const first = pickNewStrikes([], [STRIKE({ id: 5 })])
-    const later = pickNewStrikes(first.seenKeys, [STRIKE({ id: 5, arrival_ms: ARRIVED + 300_000 })])
+    const later = pickNewStrikes(first.seenKeys, [STRIKE({ id: 5, time_utc: new Date(ARRIVED + 300_000).toISOString() })])
     expect(later.fresh).toHaveLength(0)
   })
 

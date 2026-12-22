@@ -112,7 +112,7 @@ export interface CatalogPositionEntry {
  * guessed place.
  *
  * Order follows the strike's own detector list, so the drawing order is stable.
- * A strike with no detector list (every REST strike, and a socket strike whose
+ * A strike with no detector list (a socket strike whose
  * properties carried none) yields an empty list, i.e. no lines.
  */
 export function detectorTargets(

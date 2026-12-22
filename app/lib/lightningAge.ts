@@ -9,21 +9,15 @@
 // Pure: no DOM, no canvas, no timers of its own (the repaint ticker takes its
 // timer functions as an argument), so vitest covers every rule without Nuxt.
 
-import { strikeTimeMs, type LightningStrike } from './lightningLive'
+import { LIGHTNING_HISTORY_MS, strikeTimeMs, type LightningStrike } from './lightningLive'
 
 /**
- * How long a strike keeps fading: 3 minutes.
+ * How long a strike keeps fading: the 30 minute history window.
  *
- * Both feeds cover about the same span, so this is the point where a strike is
- * leaving the map anyway rather than a separate visual choice:
- *  - the socket feed is a rolling window of roughly 3 minutes, and
- *    SOCKET_DISPLAY_WINDOW_MS (lib/lightningLive.ts) drops a socket strike at
- *    3 minutes past its first-seen arrival time;
- *  - the REST feed carries ~3 minutes of strikes.
- * Reusing that span means the oldest strike still on screen is the one at the
- * floor, and nothing is faded out while it is still worth looking at.
+ * A strike is on the map for LIGHTNING_HISTORY_MS, so the fade runs over
+ * exactly that span: the oldest strike still drawn is the one at the floor.
  */
-export const STRIKE_FADE_WINDOW_MS = 3 * 60_000
+export const STRIKE_FADE_WINDOW_MS = LIGHTNING_HISTORY_MS
 
 /**
  * The dimmest a strike is ever drawn: 0.2, i.e. one fifth of full strength.
@@ -65,13 +59,7 @@ export function ageOpacity(ageMs: number): number {
 
 /**
  * The instant a strike is dated from, in epoch ms, or null when it carries no
- * usable time. One rule for both feeds, and the same one mergeLightning uses:
- *  - a SOCKET strike is dated from its `arrival_ms` — the moment our page
- *    received the frame that first carried it. The socket's own `time` is
- *    weeks to years in the future (see lib/lightningLive.ts), so it is never
- *    read;
- *  - a REST strike is dated from its `time_utc`, the real strike time.
- * When neither is usable the strike cannot be aged.
+ * usable time: its feed time (`time_utc`, see lib/lightningLive.ts).
  */
 export function strikeTimestampMs(s: LightningStrike): number | null {
   return strikeTimeMs(s)
@@ -82,8 +70,8 @@ export function strikeTimestampMs(s: LightningStrike): number | null {
  *
  * A strike with NO usable time (see strikeTimestampMs) is drawn at full
  * strength (1.0): it cannot be aged, and guessing "old" would hide data the
- * feeds did give us. In practice the merge already drops such socket strikes;
- * this only covers a REST strike with an unparseable `time_utc`.
+ * feed gave us. In practice recentStrikes() already drops such a strike, so this
+ * is only a guard for a direct caller.
  */
 export function strikeOpacity(s: LightningStrike, nowMs: number): number {
   const at = strikeTimestampMs(s)
@@ -95,11 +83,11 @@ export function strikeOpacity(s: LightningStrike, nowMs: number): number {
 //
 // The fade only moves on screen if the canvas is repainted as time passes:
 // drawLightning() runs on data changes and map moves, and neither happens
-// between socket frames (one every ~5 s) or during a REST-only spell (one every
-// 5 min). So one slow interval repaints the lightning layer while it is on.
+// between socket frames. So one slow interval repaints the lightning layer
+// while it is on.
 //
-// 1000 ms and not a frame loop: the fade is a slow linear ramp over 3 minutes,
-// so a 1 s step is visually continuous (0.2 / 180 ≈ 0.0011 of alpha per tick)
+// 1000 ms and not a frame loop: the fade is a slow linear ramp over 30 minutes,
+// so a 1 s step is visually continuous (0.8 / 1800 ≈ 0.0004 of alpha per tick)
 // and costs one canvas pass per second instead of 60. It is a repaint only —
 // no fetch, no merge, no state change.
 export const LIGHTNING_REPAINT_MS = 1000

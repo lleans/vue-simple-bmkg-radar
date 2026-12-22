@@ -7,7 +7,6 @@
 import { describe, expect, it } from 'vitest'
 import {
   LAST_FRAME_STORAGE_KEY,
-  LIGHTNING_STALE_MS,
   REFETCH_THROTTLE_MS,
   REFRESH_CACHE_SLOT_MS,
   advanceLiveWindowEnd,
@@ -28,7 +27,6 @@ import {
   setReduced,
   shouldPollRadar,
   shouldRefetchOnReturn,
-  shouldRefreshLightningOnReturn,
   shouldReplay,
   startIndexFor,
   tick,
@@ -337,13 +335,13 @@ describe('tab-return throttles', () => {
     expect(shouldRefetchOnReturn(T0, T0 + 60_000)).toBe(true)
     expect(shouldRefetchOnReturn(T0, T0 + 5 * MIN)).toBe(true)
   })
+})
 
-  it('refreshes lightning REST only when it is older than 5 minutes', () => {
-    expect(LIGHTNING_STALE_MS).toBe(5 * MIN)
-    expect(shouldRefreshLightningOnReturn(null, T0)).toBe(true)
-    expect(shouldRefreshLightningOnReturn(T0, T0 + 4 * MIN)).toBe(false)
-    expect(shouldRefreshLightningOnReturn(T0, T0 + 5 * MIN)).toBe(false)
-    expect(shouldRefreshLightningOnReturn(T0, T0 + 5 * MIN + 1)).toBe(true)
+describe('lightning is no longer refetched on tab return', () => {
+  it('exports no REST tab-return helper: the socket reconnects on its own', async () => {
+    const mod = await import('./radarTimeline')
+    expect(Object.keys(mod)).not.toContain('shouldRefreshLightningOnReturn')
+    expect(Object.keys(mod)).not.toContain('LIGHTNING_STALE_MS')
   })
 })
 

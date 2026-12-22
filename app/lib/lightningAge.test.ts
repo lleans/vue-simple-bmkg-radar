@@ -10,29 +10,19 @@ import {
   strikeOpacity,
   strikeTimestampMs,
 } from './lightningAge'
-import type { LightningStrike, SocketStrike } from './lightningLive'
+import { LIGHTNING_HISTORY_MS, type LightningStrike } from './lightningLive'
 
 const NOW = Date.parse('2026-06-19T14:30:00.000Z')
 
-/** A REST strike: no arrival_ms, a real time_utc. */
-function restStrike(timeUtc: string): LightningStrike {
+/** A strike dated by the feed's own time (time_utc). */
+function strikeAt(timeUtc: string): LightningStrike {
   return { time_utc: timeUtc, lat: -6.18, lon: 106.82, current_ka: 12.3 }
 }
 
-/** A socket strike: arrival_ms is the display time, time_utc repeats it. */
-function socketStrike(arrivalMs: number): SocketStrike {
-  return {
-    time_utc: new Date(arrivalMs).toISOString(),
-    arrival_ms: arrivalMs,
-    lat: -6.18,
-    lon: 106.82,
-    current_ka: 12.3,
-  }
-}
-
 describe('constants', () => {
-  it('uses a 3 minute window and a 0.2 floor', () => {
-    expect(STRIKE_FADE_WINDOW_MS).toBe(180_000)
+  it('fades over the 30 minute history window and bottoms out at 0.2', () => {
+    expect(STRIKE_FADE_WINDOW_MS).toBe(30 * 60_000)
+    expect(STRIKE_FADE_WINDOW_MS).toBe(LIGHTNING_HISTORY_MS)
     expect(STRIKE_FADE_FLOOR).toBe(0.2)
   })
 
@@ -84,41 +74,30 @@ describe('ageOpacity', () => {
 })
 
 describe('strikeTimestampMs', () => {
-  it('dates a socket strike from arrival_ms, not its time_utc', () => {
-    const s = socketStrike(NOW)
-    // A deliberately wrong time_utc: arrival_ms must win.
-    expect(strikeTimestampMs({ ...s, time_utc: '2030-01-01T00:00:00.000Z' })).toBe(NOW)
+  it('dates a strike from its feed time_utc', () => {
+    expect(strikeTimestampMs(strikeAt('2026-06-19T14:29:00.000Z'))).toBe(NOW - 60_000)
   })
 
-  it('dates a REST strike from time_utc', () => {
-    expect(strikeTimestampMs(restStrike('2026-06-19T14:29:00.000Z'))).toBe(NOW - 60_000)
-  })
-
-  it('returns null when neither is usable', () => {
-    expect(strikeTimestampMs(restStrike(''))).toBeNull()
-    expect(strikeTimestampMs(restStrike('not a date'))).toBeNull()
+  it('returns null when the time is unusable', () => {
+    expect(strikeTimestampMs(strikeAt(''))).toBeNull()
+    expect(strikeTimestampMs(strikeAt('not a date'))).toBeNull()
   })
 })
 
 describe('strikeOpacity', () => {
-  it('fades a socket strike by its arrival time', () => {
-    expect(strikeOpacity(socketStrike(NOW), NOW)).toBe(1)
-    expect(strikeOpacity(socketStrike(NOW - 90_000), NOW)).toBeCloseTo(0.6, 12)
-    expect(strikeOpacity(socketStrike(NOW - 180_000), NOW)).toBe(STRIKE_FADE_FLOOR)
-  })
-
-  it('fades a REST strike by its time_utc', () => {
-    // 30 s into a 3 min window is 1/6 of the way down: 1 - 0.8 / 6.
-    expect(strikeOpacity(restStrike(new Date(NOW - 30_000).toISOString()), NOW)).toBeCloseTo(1 - 0.8 / 6, 12)
-    expect(strikeOpacity(restStrike(new Date(NOW - 200_000).toISOString()), NOW)).toBe(STRIKE_FADE_FLOOR)
+  it('fades a strike by its feed time', () => {
+    expect(strikeOpacity(strikeAt(new Date(NOW).toISOString()), NOW)).toBe(1)
+    // 15 min into the 30 min window is halfway down: 0.6.
+    expect(strikeOpacity(strikeAt(new Date(NOW - 15 * 60_000).toISOString()), NOW)).toBeCloseTo(0.6, 12)
+    expect(strikeOpacity(strikeAt(new Date(NOW - 30 * 60_000).toISOString()), NOW)).toBe(STRIKE_FADE_FLOOR)
   })
 
   it('draws a strike with no usable time at full strength', () => {
-    expect(strikeOpacity(restStrike('not a date'), NOW)).toBe(1)
+    expect(strikeOpacity(strikeAt('not a date'), NOW)).toBe(1)
   })
 
   it('draws a strike that is somehow in the future at full strength', () => {
-    expect(strikeOpacity(restStrike(new Date(NOW + 5_000).toISOString()), NOW)).toBe(1)
+    expect(strikeOpacity(strikeAt(new Date(NOW + 5_000).toISOString()), NOW)).toBe(1)
   })
 })
 

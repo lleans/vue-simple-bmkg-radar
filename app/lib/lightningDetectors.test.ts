@@ -131,8 +131,7 @@ describe('detectorTargets — the hover line selection', () => {
   })
 
   it('draws no lines for a strike with no detector list', () => {
-    // Every REST strike looks like this, and so does a socket strike whose
-    // properties carried no detector lists.
+    // A strike whose socket properties carried no detector lists looks like this.
     expect(detectorTargets({}, sensors)).toEqual([])
     expect(detectorTargets({ detectors: [] }, sensors)).toEqual([])
   })
@@ -199,7 +198,7 @@ describe('the card still shows what it should for a sensor', () => {
       current_ka: 1,
       detectors: parseDetectorList(IDS, CODES).detectors,
     })
-    expect(card.currentText).toBe('1.0 kA')
+    expect(card.detail).toBe('1.0 kA')
   })
 })
 

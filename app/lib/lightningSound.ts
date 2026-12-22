@@ -17,9 +17,9 @@ import { socketKey, type LightningStrike } from './lightningLive'
 
 // --- New-strike decision ---------------------------------------------------
 
-// How many strike keys the caller keeps around. A socket strike only lives for
-// 3 minutes (SOCKET_DISPLAY_WINDOW_MS), so 500 keys comfortably covers every
-// strike that could still be re-sent; the oldest are dropped past that.
+// How many strike keys the caller keeps around. A frame carries well under 500
+// strikes, so 500 covers every strike that could still be re-sent in the 30
+// minute window (LIGHTNING_HISTORY_MS); the oldest are dropped past that.
 export const SEEN_KEY_LIMIT = 500
 
 export interface NewStrikes {
@@ -32,8 +32,8 @@ export interface NewStrikes {
 /**
  * Decides which of `strikes` are new: a strike already in `seen` (and a strike
  * repeated inside this same list) produces no `fresh` entry, so a strike that
- * was already shown never plays the sound again. Identity is socketKey(), the
- * same id + position + kA key the socket window de-duplicates on.
+ * was already shown never plays the sound again. Identity is socketKey(): the
+ * id + position + kA key.
  */
 export function pickNewStrikes(
   seen: readonly string[],

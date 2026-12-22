@@ -13,7 +13,7 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import { useRadarApi, zoomToResolution, type RadarFrame, type RadarStation, type RadarTimeseries, type RadarVcut } from '~/composables/useRadarApi'
 import { useLightning, type LightningStrike } from '~/composables/useLightning'
 import { useStationCatalog, catalogIndex } from '~/composables/useStationCatalog'
-import { strikeColor, strikeDisplay } from '~/lib/lightningLive'
+import { STRIKE_COLOR, strikeDisplay } from '~/lib/lightningLive'
 import { inPaddedBounds, nearestWithin, viewPadFraction, type GeoBounds } from '~/lib/mapBounds'
 import { createRepaintTicker, strikeOpacity } from '~/lib/lightningAge'
 import {
@@ -48,7 +48,6 @@ import {
   advanceLiveWindowEnd,
   shouldPollRadar,
   shouldRefetchOnReturn,
-  shouldRefreshLightningOnReturn,
 } from '~/lib/radarTimeline'
 import {
   DETECTOR_DASH,
@@ -100,18 +99,20 @@ const {
 // --- Lightning layer -------------------------------------------------------
 const {
   strikes: lightningStrikes,
-  socketStrikes: lightningSocketStrikes,
+  feedNewestMs: lightningFeedNewestMs,
   sensors: lightningSensors,
   sensorsLayerOn: lightningSensorsLayerOn,
   enabled: lightningEnabled,
-  lastRestAt: lightningLastRestAt,
-  fetchLightning,
   startAutoRefresh: startLightningRefresh,
   stopAutoRefresh: stopLightningRefresh,
 } = useLightning()
+// The feed's newest strike, as text, for the empty-window note in the legend.
+const lightningFeedNewestText = computed(() => lightningFeedNewestMs.value === null
+  ? ''
+  : new Date(lightningFeedNewestMs.value).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))
 
 // --- Lightning sound cue ---------------------------------------------------
-// A short synthesized zap when NEW socket strikes arrive (see
+// A short synthesized zap when NEW strikes arrive (see
 // lib/lightningSound.ts). Off until the user turns the speaker on, and then
 // remembered across visits (see the persisted-preferences block below).
 const lightningSoundOn = ref(false)
@@ -119,6 +120,9 @@ const lightningSoundOn = ref(false)
 // (the rate limit). Plain module refs, not reactive: nothing renders them.
 let soundedKeys: string[] = []
 let soundPlays: number[] = []
+// False until the first strike list after the layer goes on. That first list
+// is the feed's whole 30 minute history, so it is marked as seen without a sound.
+let soundPrimed = false
 const tabHidden = ref(false)
 // The rings of the sound-travel ping that follows each new strike: they grow
 // out of the strike dot at the speed of sound, scaled by SOUND_TIME_SCALE (see
@@ -189,8 +193,8 @@ function setupReducedMotion() {
   reducedMotionMq.addEventListener('change', onReducedMotionChange)
 }
 
-// Only the SOCKET window can introduce a new strike, so a REST poll (which
-// re-delivers the same 3 minutes) never triggers the sound or the ping.
+// Only a NEW strike (one whose key was not seen) sounds or pings. The frame
+// re-sends the same strikes until they age out, so re-sent strikes stay silent.
 // The seen-history is advanced BEFORE the mute gate: a strike that arrives
 // while the tab is hidden or the toggle is off is still marked as seen, so
 // turning the sound on (or coming back to the tab) does not replay a backlog
@@ -199,9 +203,13 @@ function setupReducedMotion() {
 // ONE watcher does both the zap and the sound-travel ring, because both need
 // the SAME `fresh` list: two watchers would see the second one run after
 // `soundedKeys` was already advanced, and it would find nothing fresh.
-watch(lightningSocketStrikes, (list) => {
+watch(lightningStrikes, (list) => {
   const { fresh, seenKeys } = pickNewStrikes(soundedKeys, list)
   soundedKeys = seenKeys
+  if (!soundPrimed) {
+    soundPrimed = true
+    return
+  }
   if (fresh.length === 0) return
   // The ring does NOT depend on the speaker toggle, only on reduced motion.
   if (!reducedMotion.value && lightningEnabled.value) {
@@ -228,6 +236,7 @@ watch(lightningSocketStrikes, (list) => {
 watch(lightningEnabled, (on) => {
   if (!on) {
     soundedKeys = []
+    soundPrimed = false
     soundPlays = []
     soundRings.value = []
     hoveredDetectors.value = []
@@ -326,9 +335,8 @@ const lightningCanvas = ref<HTMLCanvasElement | null>(null)
 const LIGHTNING_HIT_PX = 8
 // The strike whose details are shown on hover. Rendered as a design-system card
 // (Teleported out of the map's overflow-hidden container so it never clips).
-// `detail` is the "12.3 kA · + polarity" line, pre-formatted in the mapping
-// layer together with the type line, which is empty when the feed did not say.
-interface SelectedStrike { time: string; currentKa: number; detail: string; polarity: string; type: string; lng: number; lat: number }
+// `detail` is the "12.3 kA" line, pre-formatted in the mapping layer.
+interface SelectedStrike { time: string; currentKa: number; detail: string; lng: number; lat: number }
 const hoveredStrike = ref<SelectedStrike | null>(null)
 // The strike under the pointer INCLUDING its detector list, and when the hover
 // started (drives the dash offset and the pulse phase, so both animations run
@@ -339,17 +347,14 @@ let hoverStartedMs = 0
 // derived from hoverStartedMs in the draw pass, so no timer is involved.
 
 // All formatting lives in strikeDisplay() so the template only shows text it
-// was given. Polarity and strike_type only come from the REST feed: a socket
-// strike covered by no REST strike has neither, so the card then shows just
-// the current and hides the type line.
+// was given. The socket feed has no polarity and no strike type, so the card
+// shows the time and the current only.
 function toSelectedStrike(s: LightningStrike): SelectedStrike {
   const display = strikeDisplay(s)
   return {
     time: display.time,
     currentKa: Number(s.current_ka),
     detail: display.detail,
-    polarity: display.polarity,
-    type: display.type,
     lng: s.lon,
     lat: s.lat,
   }
@@ -394,10 +399,10 @@ function drawLightning() {
     if (!inPaddedBounds(s.lat, s.lon, geo, strikePad)) continue
     const p = map.project([s.lon, s.lat])
     if (p.x < -20 || p.y < -20 || p.x > w + 20 || p.y > h + 20) continue
-    // CG strikes bright yellow, IC (in-cloud) a paler tone, unknown gold.
-    // Radius grows with |kA|. The colour comes from the mapping layer.
+    // Every strike is the same gold; the socket has no strike type to split on.
+    // Radius grows with |kA|.
     const k = Math.min(50, Math.abs(Number(s.current_ka) || 0)) / 50
-    const color = strikeColor(s)
+    const color = STRIKE_COLOR
     // Age fade: both alphas are scaled by the strike's opacity, so a brand new
     // strike is drawn at the full 0.18 / 0.9 and the oldest on screen at 0.2 of
     // that (lib/lightningAge.ts). Colours and radii are untouched.
@@ -603,10 +608,9 @@ watch([lightningStrikes, lightningEnabled], () => {
 }, { deep: false })
 
 // The age fade only moves if the canvas is repainted as time passes, and
-// nothing else repaints the strike layer between socket frames (~5 s) or during
-// a REST-only spell (~5 min). So one 1 s interval (LIGHTNING_REPAINT_MS in
-// lib/lightningAge.ts) redraws while the layer is on — a repaint only, no fetch
-// and no merge — and is stopped when the layer goes off or the component
+// nothing else repaints the strike layer between frames. So one 1 s interval
+// (LIGHTNING_REPAINT_MS in lib/lightningAge.ts) redraws while the layer is on —
+// a repaint only, no fetch — and is stopped when the layer goes off or the component
 // unmounts (see onUnmounted).
 const fadeTicker = createRepaintTicker(() => drawLightning())
 watch(lightningEnabled, (on) => {
@@ -1719,8 +1723,7 @@ const { idx: frameIdx, playing, currentFrame, play, pause, seek, speed, setSpeed
 // replay (shouldReplay in lib/radarTimeline.ts). Without the poll, an idle page
 // never saw a newer frame.
 //
-// - Tab return: at most once a minute (shouldRefetchOnReturn). The lightning
-//   REST list is refetched on return too when it is more than 5 minutes old.
+// - Tab return: at most once a minute (shouldRefetchOnReturn).
 // - Poll: every RADAR_POLL_MS while the page is visible and the map exists
 //   (shouldPollRadar). A tick is skipped while the previous refresh is still in
 //   flight, so ticks never stack.
@@ -1777,9 +1780,6 @@ async function refreshOnReturn() {
   if (!radarPaused() && shouldRefetchOnReturn(lastReturnRefetchMs, now)) {
     lastReturnRefetchMs = now
     await refreshVisibleProducts()
-  }
-  if (lightningEnabled.value && shouldRefreshLightningOnReturn(lightningLastRestAt.value, now)) {
-    void fetchLightning()
   }
 }
 
@@ -2331,8 +2331,8 @@ onMounted(async () => {
 
   // Restore the saved lightning layer and sound choices. Client-only, after
   // mount, so SSR and the first client render agree (see the block above).
-  // The layer restore goes through useState, so useLightning starts its REST
-  // poll and socket the moment it is switched on, exactly like a toggle.
+  // The layer restore goes through useState, so useLightning opens its socket
+  // the moment it is switched on, exactly like a toggle.
   const savedPrefs = readLightningPrefs(browserPrefsStorage())
   lightningEnabled.value = savedPrefs.enabled
   lightningSoundOn.value = savedPrefs.sound
@@ -2531,7 +2531,6 @@ const tzAbbrev = computed(() => {
             <div class="mt-1 space-y-0.5 text-[11px] leading-relaxed text-muted-foreground">
               <div>{{ hoveredStrike.time }}</div>
               <div>{{ hoveredStrike.detail }}</div>
-              <div v-if="hoveredStrike.type">{{ hoveredStrike.type }}</div>
             </div>
           </div>
         </div>
@@ -2674,7 +2673,8 @@ const tzAbbrev = computed(() => {
         </HoverCardTrigger>
         <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
           <p class="text-xs font-medium">Lightning — live strikes</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Dots are strikes from the last 3 minutes. Hover one for its time, kA and polarity.</p>
+          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Dots are strikes from the last 30 minutes. Hover one for its time and kA.</p>
+          <p v-if="lightningEnabled && lightningStrikes.length === 0" class="mt-1 text-[11px] leading-relaxed text-muted-foreground">No strikes in the last 30 minutes.<span v-if="lightningFeedNewestText"> The feed's newest strike is {{ lightningFeedNewestText }}.</span></p>
           <p class="mt-2 text-xs font-medium">Sensors</p>
           <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Rings are BMKG sensors: blue when online, dark blue when offline. Hover one for its status.</p>
         </HoverCardContent>

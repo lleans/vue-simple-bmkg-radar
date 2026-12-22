@@ -1,72 +1,75 @@
 import { describe, it, expect } from 'vitest'
+import * as lib from './lightningLive'
 import {
-  CG_COLOR,
-  IC_COLOR,
-  MATCH_MAX_DELTA_MS,
-  EMPTY_SOCKET_WINDOW,
-  REST_REFRESH_MS,
-  SOCKET_DISPLAY_WINDOW_MS,
+  LIGHTNING_HISTORY_MS,
+  LIGHTNING_FUTURE_SKEW_MS,
+  STRIKE_COLOR,
   coord3,
-  createRestPoller,
-  expireSocketWindow,
+  feedNewestMs,
   liveSocketUrl,
-  mergeKey,
-  mergeLightning,
   nextReconnectDelayMs,
-  restErrorMessage,
   parseLiveFrame,
-  shouldUseRestFallback,
+  recentStrikes,
   socketCurrentToKa,
   socketKey,
-  strikeColor,
   strikeDisplay,
+  strikeTimeMs,
   strikesFromFeatures,
-  updateSocketWindow,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
-  WS_CONSECUTIVE_FAILURE_LIMIT,
   type LightningFeature,
   type LightningFeatureCollection,
   type LightningStrike,
-  type SocketStrike,
 } from './lightningLive'
 
-// A socket feature as the relay really sends it: Point geometry [lng, lat],
-// no polarity, no strike_type, `current` in amperes, `time` in WIB. The `time`
-// is deliberately in the future: the real feed dates every feature days to
-// years ahead, and nothing may depend on it.
-function feature(
-  id: number,
-  current: number,
-  lng: number,
-  lat: number,
-  wib = '2030-06-19 14:27:21',
-): LightningFeature {
+// A socket feature as the relay sends it: Point geometry [lng, lat], no
+// polarity, no strike_type, `current` in amperes, and the feed's own time both
+// as `time` (WIB wall clock, written as if UTC) and `epoch_sec` (the same
+// instant as a UTC epoch in seconds).
+function feature(id: number, current: number, lng: number, lat: number, epochSec: number): LightningFeature {
+  const epoch = epochSec.toFixed(3)
   return {
     properties: {
       id,
       current,
       detector: 'YOGLD,SMGLD,CLPLD,SRGLD',
       detector_kode: '10150,10149,10148,10084',
-      tanggal: wib.slice(0, 10),
-      time: wib,
-      menit: wib.slice(11, 16),
+      tanggal: new Date(epochSec * 1000).toISOString().slice(0, 10),
+      time: new Date(epochSec * 1000).toISOString().slice(0, 19).replace('T', ' '),
+      epoch_sec: epoch,
+      menit: 0,
     },
     geometry: { type: 'Point', coordinates: [lng, lat] },
   }
 }
 
-// The 7 features of a real captured frame. Every one is dated in the FUTURE
-// (14 days to 3.5 years ahead of the capture), which is exactly why the old
-// 60 s future-drop rule hid the whole socket feed.
+const NOW = Date.parse('2026-12-22T09:36:00Z')
+const NOW_S = NOW / 1000
+
+// The feed's clock for a strike `minutesAgo` before NOW.
+const ago = (minutesAgo: number) => NOW_S - minutesAgo * 60
+
+// The frame measured on 2026-12-22 at 09:35 UTC: 183 strikes, 174 of them
+// carrying the same timestamp (2026-12-08 00:33 UTC, about 14 days before the
+// page clock), one strike dated about 20 h AHEAD of the page clock, and no
+// strike in the last 30 minutes. This is the case the page must not show as live.
+const MEASURED_FRAME_FEATURES: LightningFeature[] = [
+  feature(186990356, 17831, 107.47756958007812, 0.1733500063419342, 1798003696.023),
+  feature(179668001, 17039, 101.2, 3.4, 1796664843),
+  feature(179668002, 9120, 102.3, 1.1, 1796664843),
+  feature(179668003, 21622, 103.4, -0.8, 1796664843),
+]
+
+
+// Seven features shaped like a real captured frame, all inside the 30 minute window.
 const CAPTURED_FRAME_FEATURES: LightningFeature[] = [
-  { properties: { id: 169862539, current: 13674, time: '2030-06-19 14:27:21', epoch_sec: '1908109641.179' }, geometry: { type: 'Point', coordinates: [101.68727111816406, 3.1699540615081787] } },
-  { properties: { id: 179668003, current: 19429, time: '2026-12-23 05:00:22', epoch_sec: '1798002022.120' }, geometry: { type: 'Point', coordinates: [103.1, 0.5] } },
-  { properties: { id: 193570327, current: 15080, time: '2026-12-22 04:38:10', epoch_sec: '1797914290.880' }, geometry: { type: 'Point', coordinates: [104.2, 1.5] } },
-  { properties: { id: 193597289, current: 5471, time: '2026-12-13 06:49:16', epoch_sec: '1797144556.331' }, geometry: { type: 'Point', coordinates: [105.3, 2.5] } },
-  { properties: { id: 193570091, current: 21176, time: '2026-12-13 04:37:14', epoch_sec: '1797136634.131' }, geometry: { type: 'Point', coordinates: [106.4, 3.5] } },
-  { properties: { id: 193538866, current: 21622, time: '2026-12-13 02:47:48', epoch_sec: '1797130068.168' }, geometry: { type: 'Point', coordinates: [107.5, 4.5] } },
-  { properties: { id: 193519831, current: 17357, time: '2026-12-13 01:44:29', epoch_sec: '1797126269.527' }, geometry: { type: 'Point', coordinates: [108.6, 5.5] } },
+  feature(169862539, 13674, 101.68727111816406, 3.1699540615081787, ago(3)),
+  feature(179668003, 19429, 103.1, 0.5, ago(5)),
+  feature(193570327, 15080, 104.2, 1.5, ago(8)),
+  feature(193597289, 5471, 105.3, 2.5, ago(11)),
+  feature(193570091, 21176, 106.4, 3.5, ago(14)),
+  feature(193538866, 21622, 107.5, 4.5, ago(20)),
+  feature(193519831, 17357, 108.6, 5.5, ago(25)),
 ]
 
 function frameOf(features: LightningFeature[]): string {
@@ -74,27 +77,197 @@ function frameOf(features: LightningFeature[]): string {
   return `42["data_petir", {"data": ${JSON.stringify(data)}, "sensor": "[]", "epoch": 1795869860}]`
 }
 
-// The moment the page received a frame.
-const ARRIVED = Date.parse('2026-11-28T12:44:20Z')
+const FRAME_EPOCH_CLUSTER_MS = 1796664843 * 1000
 
-const REST = (over: Partial<LightningStrike> = {}): LightningStrike => ({
-  time_utc: '2026-11-28T12:44:20Z',
-  lat: -6.1806,
-  lon: 106.8117,
-  current_ka: 18.844,
-  polarity: '-',
-  strike_type: 'CG',
-  ...over,
+describe('the strike list is socket-only', () => {
+  it('no longer exports the REST merge, the REST poll or their helpers', () => {
+    const names = Object.keys(lib)
+    for (const gone of [
+      'mergeLightning',
+      'createRestPoller',
+      'REST_REFRESH_MS',
+      'restErrorMessage',
+      'shouldUseRestFallback',
+      'updateSocketWindow',
+      'expireSocketWindow',
+      'strikeColor',
+      'IC_COLOR',
+      'CG_COLOR',
+    ]) {
+      expect(names).not.toContain(gone)
+    }
+  })
+
+  it('shows at most 30 minutes of history, and says so in one constant', () => {
+    expect(LIGHTNING_HISTORY_MS).toBe(30 * 60_000)
+  })
+
+  it('draws every strike in one colour (the socket has no strike type)', () => {
+    expect(STRIKE_COLOR).toBe('#FFD700')
+  })
 })
 
-const SOCKET = (over: Partial<SocketStrike> = {}): SocketStrike => ({
-  time_utc: new Date(ARRIVED).toISOString(),
-  arrival_ms: ARRIVED,
-  lat: -6.1806,
-  lon: 106.8117,
-  current_ka: 18.674,
-  ...over,
+describe('strikesFromFeatures — feed time', () => {
+  it('dates each strike from the feed epoch_sec, not from the page clock', () => {
+    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [
+      feature(1, 19429, 103.1, 0.5, 1798002022.12),
+    ] })
+    expect(s!.time_utc).toBe('2026-12-23T05:00:22.120Z')
+    expect(s!.current_ka).toBe(19.429)
+    expect(s!.id).toBe(1)
+  })
+
+  it('carries no polarity, strike type or arrival stamp: the socket has none', () => {
+    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [
+      feature(2, 13674, 106.8, -6.2, ago(1) ),
+    ] })
+    expect('polarity' in s!).toBe(false)
+    expect('strike_type' in s!).toBe(false)
+    expect('arrival_ms' in s!).toBe(false)
+  })
+
+  it('falls back to the time field when epoch_sec is missing', () => {
+    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [
+      { properties: { id: 3, current: 5000, time: '2026-12-23 05:00:22' }, geometry: { type: 'Point', coordinates: [106, -6] } },
+    ] })
+    expect(s!.time_utc).toBe('2026-12-23T05:00:22.000Z')
+  })
+
+  it('skips a strike that has no usable time at all', () => {
+    const out = strikesFromFeatures({ type: 'FeatureCollection', features: [
+      { properties: { id: 4, current: 5000, time: 'nope', epoch_sec: 'nope' }, geometry: { type: 'Point', coordinates: [106, -6] } },
+    ] })
+    expect(out).toEqual([])
+  })
+
+  it('keeps negative currents and converts them the same way', () => {
+    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [
+      feature(5, -42000, 112.64, -7.82, ago(1)),
+    ] })
+    expect(s!.current_ka).toBe(-42)
+  })
+
+  it('skips features without usable coordinates', () => {
+    const bad: LightningFeature = {
+      properties: { id: 6, current: 5, epoch_sec: String(ago(1)) },
+      // @ts-expect-error — malformed geometry: empty coordinates array.
+      geometry: { coordinates: [] },
+    }
+    const ok = feature(7, 5000, 106.8, -6.1, ago(1))
+    expect(strikesFromFeatures({ type: 'FeatureCollection', features: [bad, ok] })).toHaveLength(1)
+  })
+
+  it('keeps the detector lists from the frame on the strike', () => {
+    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [
+      feature(8, 5000, 106.8, -6.1, ago(1)),
+    ] })
+    expect(s!.detectors).toEqual([
+      { id: 10150, code: 'YOGLD' },
+      { id: 10149, code: 'SMGLD' },
+      { id: 10148, code: 'CLPLD' },
+      { id: 10084, code: 'SRGLD' },
+    ])
+  })
+
+  it('returns an empty list for an empty frame', () => {
+    expect(strikesFromFeatures({ type: 'FeatureCollection', features: [] })).toEqual([])
+  })
 })
+
+describe('recentStrikes — the 30 minute history', () => {
+  const at = (minutesAgo: number): LightningStrike => ({
+    time_utc: new Date(NOW - minutesAgo * 60_000).toISOString(),
+    lat: -6, lon: 106, current_ka: 10,
+  })
+
+  it('keeps strikes from the last 30 minutes and drops older ones', () => {
+    const kept = recentStrikes([at(1), at(12), at(29)], NOW)
+    expect(kept).toHaveLength(3)
+    expect(recentStrikes([at(31), at(45), at(600)], NOW)).toEqual([])
+  })
+
+  it('keeps a strike exactly 30 minutes old and drops one 1 ms older', () => {
+    expect(recentStrikes([at(30)], NOW)).toHaveLength(1)
+    const justOver: LightningStrike = { ...at(30), time_utc: new Date(NOW - 30 * 60_000 - 1).toISOString() }
+    expect(recentStrikes([justOver], NOW)).toEqual([])
+  })
+
+  it('tolerates a page clock that is slightly behind the feed, and no more', () => {
+    expect(LIGHTNING_FUTURE_SKEW_MS).toBe(60_000)
+    const ahead30s: LightningStrike = { ...at(0), time_utc: new Date(NOW + 30_000).toISOString() }
+    const ahead20h: LightningStrike = { ...at(0), time_utc: new Date(NOW + 20 * 3600_000).toISOString() }
+    expect(recentStrikes([ahead30s], NOW)).toHaveLength(1)
+    expect(recentStrikes([ahead20h], NOW)).toEqual([])
+  })
+
+  it('shows nothing for the frame measured on 2026-12-22: stale and future-dated only', () => {
+    const measured = strikesFromFeatures({ type: 'FeatureCollection', features: MEASURED_FRAME_FEATURES })
+    expect(measured).toHaveLength(4)
+    expect(recentStrikes(measured, NOW)).toEqual([])
+    // ...but the newest of them is still readable, so the page can say how stale the feed is.
+    expect(feedNewestMs(measured)).toBe(1798003696023)
+  })
+
+  it('keeps the frame epoch cluster out of a 30 minute window', () => {
+    const cluster = strikesFromFeatures({ type: 'FeatureCollection', features: [
+      feature(9, 17039, 101.2, 3.4, FRAME_EPOCH_CLUSTER_MS / 1000),
+    ] })
+    expect(cluster[0]!.time_utc).toBe(new Date(FRAME_EPOCH_CLUSTER_MS).toISOString())
+    expect(recentStrikes(cluster, NOW)).toEqual([])
+  })
+})
+
+describe('feedNewestMs', () => {
+  it('returns the newest strike time, or null for an empty list', () => {
+    const a: LightningStrike = { time_utc: '2026-12-22T09:00:00.000Z', lat: 0, lon: 0, current_ka: 1 }
+    const b: LightningStrike = { time_utc: '2026-12-22T09:20:00.000Z', lat: 0, lon: 0, current_ka: 1 }
+    expect(feedNewestMs([a, b])).toBe(Date.parse(b.time_utc))
+    expect(feedNewestMs([])).toBeNull()
+  })
+})
+
+describe('strikeTimeMs', () => {
+  it('reads the strike time from time_utc, and is null when it is unusable', () => {
+    expect(strikeTimeMs({ time_utc: '2026-12-22T09:00:00.000Z', lat: 0, lon: 0, current_ka: 1 })).toBe(Date.parse('2026-12-22T09:00:00.000Z'))
+    expect(strikeTimeMs({ time_utc: 'nope', lat: 0, lon: 0, current_ka: 1 })).toBeNull()
+  })
+})
+
+describe('strikeDisplay', () => {
+  const s: LightningStrike = { time_utc: '2026-12-22T09:00:00.000Z', lat: -6, lon: 106, current_ka: 19.42 }
+  const fmt = (iso: string) => `T(${iso})`
+
+  it('shows the strike time and its current in kA, one decimal', () => {
+    const d = strikeDisplay(s, fmt)
+    expect(d.time).toBe('T(2026-12-22T09:00:00.000Z)')
+    expect(d.detail).toBe('19.4 kA')
+  })
+
+  it('has no polarity or type: the socket does not carry them', () => {
+    const d = strikeDisplay(s, fmt)
+    expect(Object.keys(d).sort()).toEqual(['detail', 'time'])
+  })
+
+  it('never formats an ampere-scale current as kA', () => {
+    const d = strikeDisplay({ ...s, current_ka: socketCurrentToKa(21622) }, fmt)
+    expect(d.detail).toBe('21.6 kA')
+  })
+
+  it('tolerates a missing time', () => {
+    expect(strikeDisplay({ ...s, time_utc: '' }, fmt).time).toBe('—')
+  })
+})
+
+describe('socketKey and coord3', () => {
+  it('rounds coordinates to 3 decimals, and keys a strike on id, place and kA', () => {
+    expect(coord3(-6.18064)).toBe(-6.181)
+    const a: LightningStrike = { id: 1, time_utc: 'x', lat: -6.18064, lon: 106.8117, current_ka: 10 }
+    const b: LightningStrike = { id: 1, time_utc: 'y', lat: -6.1806, lon: 106.8117, current_ka: 10 }
+    expect(socketKey(a)).toBe(socketKey(b))
+    expect(socketKey({ ...b, id: 2 })).not.toBe(socketKey(b))
+  })
+})
+
 
 describe('parseLiveFrame', () => {
   it('parses a data_petir frame into its FeatureCollection', () => {
@@ -134,71 +307,6 @@ describe('parseLiveFrame', () => {
   })
 })
 
-describe('strikesFromFeatures — arrival time', () => {
-  it('stamps each strike with the frame arrival time, not the feed time', () => {
-    const strikes = strikesFromFeatures({ type: 'FeatureCollection', features: [
-      feature(1, 13674, 106.8117, -6.1806, '2030-06-19 14:27:21'),
-    ] }, ARRIVED)
-    expect(strikes).toHaveLength(1)
-    const s = strikes[0]!
-    // The display time IS the arrival time, and the feed's 2030 date is gone.
-    expect(s.arrival_ms).toBe(ARRIVED)
-    expect(s.time_utc).toBe('2026-11-28T12:44:20.000Z')
-    expect(s.time_utc).not.toContain('2030')
-    // Amperes to kA.
-    expect(s.current_ka).toBe(13.674)
-    // The socket feed has neither field; we must not invent values.
-    expect(s.polarity).toBeUndefined()
-    expect(s.strike_type).toBeUndefined()
-    expect(s.id).toBe(1)
-  })
-
-  it('ignores a rubbish or missing feed time and epoch_sec', () => {
-    const [a] = strikesFromFeatures({ type: 'FeatureCollection', features: [
-      { properties: { id: 7, current: 1000, time: 'nope', epoch_sec: '1908109641.179' }, geometry: { type: 'Point', coordinates: [101.68, 3.17] } },
-    ] }, ARRIVED)
-    expect(a!.time_utc).toBe('2026-11-28T12:44:20.000Z')
-    expect(a!.arrival_ms).toBe(ARRIVED)
-
-    const [b] = strikesFromFeatures({ type: 'FeatureCollection', features: [
-      { properties: { id: 8, current: 1000 }, geometry: { type: 'Point', coordinates: [106, -6] } },
-    ] }, ARRIVED)
-    expect(b!.time_utc).toBe('2026-11-28T12:44:20.000Z')
-  })
-
-  it('stamps every feature of the captured future-dated frame with the arrival time', () => {
-    const strikes = strikesFromFeatures(
-      { type: 'FeatureCollection', features: CAPTURED_FRAME_FEATURES },
-      ARRIVED,
-    )
-    expect(strikes).toHaveLength(7)
-    for (const s of strikes) {
-      expect(s.arrival_ms).toBe(ARRIVED)
-      expect(s.time_utc).toBe('2026-11-28T12:44:20.000Z')
-    }
-  })
-
-  it('keeps negative currents and converts them the same way', () => {
-    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [
-      feature(2, -42000, 112.64, -7.82),
-    ] }, ARRIVED)
-    expect(s!.current_ka).toBe(-42)
-  })
-
-  it('skips features without usable coordinates', () => {
-    const bad: LightningFeature = {
-      properties: { id: 3, current: 5 },
-      // @ts-expect-error — malformed geometry: empty coordinates array.
-      geometry: { coordinates: [] },
-    }
-    const ok = feature(4, 5000, 106.8, -6.1)
-    expect(strikesFromFeatures({ type: 'FeatureCollection', features: [bad, ok] }, ARRIVED)).toHaveLength(1)
-  })
-
-  it('returns an empty list for an empty frame', () => {
-    expect(strikesFromFeatures({ type: 'FeatureCollection', features: [] }, ARRIVED)).toEqual([])
-  })
-})
 
 describe('socketCurrentToKa', () => {
   it('divides amperes by 1000', () => {
@@ -226,496 +334,6 @@ describe('socketCurrentToKa', () => {
   })
 })
 
-describe('updateSocketWindow — de-duplication across frames', () => {
-  const FIRST = ARRIVED
-  const SECOND = ARRIVED + 5_000
-
-  function frame(ids: number[], arrivedMs: number): SocketStrike[] {
-    return strikesFromFeatures(
-      {
-        type: 'FeatureCollection',
-        features: ids.map(id => feature(
-          id,
-          1000 + id,
-          100 + id / 10,
-          id / 10,
-          // Still future-dated, as the real feed is.
-          '2029-03-04 05:06:07',
-        )),
-      },
-      arrivedMs,
-    )
-  }
-
-  function ids(window: { strikes: SocketStrike[] }): (string | number | undefined)[] {
-    return window.strikes.map(s => s.id)
-  }
-
-  it('does not duplicate a strike that the next frame re-sends', () => {
-    const w1 = updateSocketWindow(EMPTY_SOCKET_WINDOW, frame([1, 2], FIRST), FIRST)
-    expect(w1.strikes).toHaveLength(2)
-    const w2 = updateSocketWindow(w1, frame([1, 2], SECOND), SECOND)
-    expect(w2.strikes).toHaveLength(2)
-    // Same strikes, and the display time did not creep forward.
-    expect(ids(w2)).toEqual([1, 2])
-    expect(w2.strikes.map(s => s.arrival_ms)).toEqual([FIRST, FIRST])
-    expect(w2.strikes.map(s => s.time_utc)).toEqual([
-      new Date(FIRST).toISOString(),
-      new Date(FIRST).toISOString(),
-    ])
-  })
-
-  it('keeps a strike only while the newest frame still carries it', () => {
-    const w1 = updateSocketWindow(EMPTY_SOCKET_WINDOW, frame([1, 2], FIRST), FIRST)
-    // Frame 2 is the newest rolling window and no longer carries strike 1.
-    const w2 = updateSocketWindow(w1, frame([2], SECOND), SECOND)
-    expect(ids(w2)).toEqual([2])
-  })
-
-  it('adds a strike that only the newest frame carries', () => {
-    const w1 = updateSocketWindow(EMPTY_SOCKET_WINDOW, frame([1], FIRST), FIRST)
-    const w2 = updateSocketWindow(w1, frame([1, 2], SECOND), SECOND)
-    expect(ids(w2)).toEqual([1, 2])
-    expect(w2.strikes[0]!.arrival_ms).toBe(FIRST)
-    expect(w2.strikes[1]!.arrival_ms).toBe(SECOND)
-  })
-
-  it('drops a re-sent strike once it is older than the display window', () => {
-    expect(SOCKET_DISPLAY_WINDOW_MS).toBe(180_000)
-    const w1 = updateSocketWindow(EMPTY_SOCKET_WINDOW, frame([1], FIRST), FIRST)
-    const atLimit = FIRST + SOCKET_DISPLAY_WINDOW_MS
-    const past = atLimit + 1
-    expect(updateSocketWindow(w1, frame([1], atLimit), atLimit).strikes).toHaveLength(1)
-    expect(updateSocketWindow(w1, frame([1], past), past).strikes).toHaveLength(0)
-  })
-
-  it('never extends a strike\'s life by re-sending it, and never re-shows it', () => {
-    // Frame every 5 s, well inside the window, for 4 minutes. The strike keeps
-    // its first-seen stamp, so it expires 3 minutes after arrival — and the
-    // frames that still carry it must not bring it back with a new stamp.
-    let window = updateSocketWindow(EMPTY_SOCKET_WINDOW, frame([1], FIRST), FIRST)
-    for (let t = FIRST + 5_000; t <= FIRST + 4 * 60_000; t += 5_000) {
-      window = updateSocketWindow(window, frame([1], t), t)
-    }
-    expect(window.strikes).toHaveLength(0)
-    // The key is remembered so a still-carrying frame cannot resurrect it.
-    expect(window.expired).toContain(socketKey(frame([1], FIRST)[0]!))
-  })
-
-  it('expires the window with no frame at all (the between-push timer)', () => {
-    const w1 = updateSocketWindow(EMPTY_SOCKET_WINDOW, frame([1], FIRST), FIRST)
-    const young = expireSocketWindow(w1, FIRST + SOCKET_DISPLAY_WINDOW_MS)
-    expect(young.strikes).toHaveLength(1)
-    const old = expireSocketWindow(w1, FIRST + SOCKET_DISPLAY_WINDOW_MS + 1)
-    expect(old.strikes).toHaveLength(0)
-    // A later frame that still carries it must not resurrect it.
-    expect(updateSocketWindow(old, frame([1], FIRST + 200_000), FIRST + 200_000).strikes).toHaveLength(0)
-  })
-
-  it('collapses a strike repeated inside one frame', () => {
-    const dup = frame([1], FIRST)
-    const window = updateSocketWindow(EMPTY_SOCKET_WINDOW, [...dup, { ...dup[0]! }], FIRST)
-    expect(window.strikes).toHaveLength(1)
-  })
-
-  it('treats same-id strikes at different places as different strikes', () => {
-    const a = strikesFromFeatures({ type: 'FeatureCollection', features: [feature(1, 1000, 100, 1)] }, FIRST)
-    const b = strikesFromFeatures({ type: 'FeatureCollection', features: [feature(1, 1000, 101, 2)] }, FIRST)
-    expect(socketKey(a[0]!)).not.toBe(socketKey(b[0]!))
-    expect(updateSocketWindow(EMPTY_SOCKET_WINDOW, b, FIRST).strikes).toHaveLength(1)
-    expect(updateSocketWindow(EMPTY_SOCKET_WINDOW, [...a, ...b], FIRST).strikes).toHaveLength(2)
-  })
-
-  it('carries the whole captured 7-feature frame through a second frame unchanged', () => {
-    const fc = { type: 'FeatureCollection' as const, features: CAPTURED_FRAME_FEATURES }
-    const w1 = updateSocketWindow(EMPTY_SOCKET_WINDOW, strikesFromFeatures(fc, FIRST), FIRST)
-    const w2 = updateSocketWindow(w1, strikesFromFeatures(fc, SECOND), SECOND)
-    expect(w1.strikes).toHaveLength(7)
-    expect(w2.strikes).toHaveLength(7)
-    expect(w2.strikes.every(s => s.arrival_ms === FIRST)).toBe(true)
-  })
-})
-
-describe('mergeLightning — no future/age drop', () => {
-  it('keeps a socket strike whose feed time is years in the future', () => {
-    // The old rule dropped this. The arrival stamp is "now", so it is shown.
-    const socket = strikesFromFeatures(
-      { type: 'FeatureCollection', features: CAPTURED_FRAME_FEATURES },
-      ARRIVED,
-    )
-    const { strikes, stats } = mergeLightning([], socket)
-    expect(strikes).toHaveLength(7)
-    expect(stats.socketTotal).toBe(7)
-    expect(stats.socketOnly).toBe(7)
-    expect(stats.dropped).toBe(0)
-    expect(stats.merged).toBe(7)
-  })
-
-  it('shows all 7 strikes of the live-like fixture, none dropped for their date', () => {
-    const fc = parseLiveFrame(frameOf(CAPTURED_FRAME_FEATURES))!
-    const arrived = Date.now()
-    const window = updateSocketWindow(EMPTY_SOCKET_WINDOW, strikesFromFeatures(fc, arrived), arrived)
-    const { strikes } = mergeLightning([], window.strikes)
-    expect(strikes).toHaveLength(7)
-    for (const s of strikes) {
-      expect(s.time_utc).toBe(new Date(arrived).toISOString())
-    }
-  })
-
-  it('keeps an old socket strike: age no longer drops anything', () => {
-    const old = SOCKET({ arrival_ms: ARRIVED - 60 * 60_000 })
-    expect(mergeLightning([], [old]).strikes).toHaveLength(1)
-  })
-})
-
-describe('detector lists on a strike', () => {
-  // A real socket feature: the two parallel detector lists are in properties.
-  const DETECTOR_FEATURE: LightningFeature = {
-    properties: {
-      id: 193538866,
-      current: 21622,
-      detector: 'YOGLD,SMGLD,CLPLD,SRGLD',
-      detector_kode: '10150,10149,10148,10084',
-    },
-    geometry: { type: 'Point', coordinates: [107.5, 4.5] },
-  }
-
-  it('keeps the detector lists from the frame on the strike', () => {
-    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [DETECTOR_FEATURE] }, ARRIVED)
-    expect(s!.detectors).toEqual([
-      { id: 10150, code: 'YOGLD' },
-      { id: 10149, code: 'SMGLD' },
-      { id: 10148, code: 'CLPLD' },
-      { id: 10084, code: 'SRGLD' },
-    ])
-  })
-
-  it('leaves detectors off a strike whose properties carry none', () => {
-    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [
-      { properties: { id: 1, current: 1000 }, geometry: { type: 'Point', coordinates: [101, 3] } },
-    ] }, ARRIVED)
-    expect(s!.detectors).toBeUndefined()
-  })
-
-  it('copies the socket detector list onto the REST strike that covered it', () => {
-    const rest = REST()
-    const socket = SOCKET({ detectors: [{ id: 10150, code: 'YOGLD' }] })
-    const { strikes, stats } = mergeLightning([rest], [socket])
-    expect(stats.matched).toBe(1)
-    expect(strikes).toHaveLength(1)
-    // The REST version of the strike is kept, with the socket's detector list.
-    expect(strikes[0]!.polarity).toBe('-')
-    expect(strikes[0]!.detectors).toEqual([{ id: 10150, code: 'YOGLD' }])
-    // The REST input array is not mutated by the copy.
-    expect(rest.detectors).toBeUndefined()
-  })
-
-  it('does not touch a REST strike with no socket detector list', () => {
-    const rest = REST()
-    const { strikes } = mergeLightning([rest], [SOCKET()])
-    expect(strikes[0]).toBe(rest)
-    expect(strikes[0]!.detectors).toBeUndefined()
-  })
-})
-
-describe('mergeLightning — REST match window', () => {
-  it('matches a REST strike inside the 5 min window and not one ms outside', () => {
-    expect(MATCH_MAX_DELTA_MS).toBe(5 * 60_000)
-    const inside = REST({ time_utc: new Date(ARRIVED - 4 * 60_000).toISOString() })
-    const atLimit = REST({ time_utc: new Date(ARRIVED - MATCH_MAX_DELTA_MS).toISOString() })
-    const outside = REST({ time_utc: new Date(ARRIVED - MATCH_MAX_DELTA_MS - 1).toISOString() })
-    expect(mergeLightning([inside], [SOCKET()]).stats.matched).toBe(1)
-    expect(mergeLightning([atLimit], [SOCKET()]).stats.matched).toBe(1)
-    expect(mergeLightning([outside], [SOCKET()]).stats.matched).toBe(0)
-  })
-
-  it('measures the window against the ARRIVAL time, not the feed time', () => {
-    // The socket strike's feed time is a year off; only arrival_ms counts.
-    const socket = SOCKET({ time_utc: '2027-12-13T01:44:29.000Z' })
-    const rest = REST({ time_utc: new Date(ARRIVED - 60_000).toISOString() })
-    const { stats, strikes } = mergeLightning([rest], [socket])
-    expect(stats.matched).toBe(1)
-    expect(strikes).toEqual([rest])
-  })
-
-  it('drops the socket strike when a REST strike covers it (REST version wins)', () => {
-    const rest = REST({ current_ka: 18.844, polarity: '-', strike_type: 'CG' })
-    const { strikes, stats } = mergeLightning([rest], [SOCKET({ current_ka: 13.674 })])
-    expect(stats.matched).toBe(1)
-    expect(stats.socketOnly).toBe(0)
-    // Exactly one strike, and it is the REST one: kA, polarity and type.
-    expect(strikes).toHaveLength(1)
-    expect(strikes[0]).toEqual(rest)
-    expect(strikes[0]!.current_ka).toBe(18.844)
-    expect(strikes[0]!.polarity).toBe('-')
-    expect(strikes[0]!.strike_type).toBe('CG')
-  })
-
-  it('matches on lat/lon rounded to 3 decimals', () => {
-    const rest = REST({ lat: -6.18064, lon: 106.81174 })
-    const socket = SOCKET({ lat: -6.18061, lon: 106.81171 })
-    expect(mergeLightning([rest], [socket]).stats.matched).toBe(1)
-    // One more decimal of separation is a different place.
-    const off = SOCKET({ lat: -6.1790, lon: 106.8117 })
-    expect(mergeLightning([rest], [off]).stats.matched).toBe(0)
-  })
-
-  it('keeps an unmatched socket strike with socket-only data', () => {
-    const rest = REST({ lat: -14.088382, lon: 130.418826 })
-    const { strikes, stats } = mergeLightning([rest], [SOCKET({ current_ka: 13.674 })])
-    expect(stats.matched).toBe(0)
-    expect(stats.socketOnly).toBe(1)
-    expect(strikes).toHaveLength(2)
-    const socket = strikes.find(s => !s.strike_type)!
-    expect(socket.current_ka).toBe(13.674)
-    expect(socket.polarity).toBeUndefined()
-  })
-
-  it('keeps REST-only strikes with full details', () => {
-    const rest = [REST(), REST({ lat: 3.1, lon: 101.2, polarity: '+', strike_type: 'IC' })]
-    const { strikes, stats } = mergeLightning(rest, [])
-    expect(stats.restTotal).toBe(2)
-    expect(strikes).toEqual(rest)
-    expect(stats.duplicates).toBe(0)
-  })
-})
-
-describe('mergeLightning — de-duplication', () => {
-  it('de-duplicates REST strikes repeated in one list', () => {
-    const rest = REST()
-    const { strikes, stats } = mergeLightning([rest, { ...rest }], [])
-    expect(strikes).toHaveLength(1)
-    expect(stats.duplicates).toBe(1)
-  })
-
-  it('de-duplicates a socket strike repeated in the merged input', () => {
-    const socket = SOCKET()
-    const { strikes, stats } = mergeLightning([], [socket, { ...socket }])
-    expect(strikes).toHaveLength(1)
-    expect(stats.duplicates).toBe(1)
-    expect(stats.socketOnly).toBe(1)
-  })
-
-  it('keeps two distinct socket strikes at the same place', () => {
-    // Different upstream ids at the same 3-decimal position are two strikes.
-    const a = SOCKET({ id: 1 })
-    const b = SOCKET({ id: 2 })
-    expect(mergeLightning([], [a, b]).strikes).toHaveLength(2)
-  })
-
-  it('keeps strikes that differ in place', () => {
-    const a = SOCKET({ id: 1 })
-    const b = SOCKET({ id: 2, lat: 9.9, lon: 99.9 })
-    const { strikes } = mergeLightning([], [a, b])
-    expect(strikes).toHaveLength(2)
-    expect(mergeKey(SOCKET({ lat: -6.18061 }))).toBe(mergeKey(SOCKET({ lat: -6.18064 })))
-    expect(coord3(-6.18064)).toBe(-6.181)
-  })
-
-  it('reports a merged total that matches the drawn list', () => {
-    const { strikes, stats } = mergeLightning(
-      [REST(), REST({ lat: 1.1, lon: 110.2 })],
-      [
-        SOCKET({ id: 1, lat: 9.9, lon: 99.9 }),
-        SOCKET({ id: 2, lat: 8.8, lon: 88.8 }),
-        // Matches the first REST strike.
-        SOCKET({ id: 3 }),
-      ],
-    )
-    expect(stats.matched).toBe(1)
-    expect(stats.socketOnly).toBe(2)
-    expect(stats.merged).toBe(strikes.length)
-    expect(strikes).toHaveLength(4)
-    expect(stats.dropped).toBe(0)
-  })
-})
-
-describe('empty and malformed input', () => {
-  it('merges an empty frame to nothing', () => {
-    const fc = parseLiveFrame(frameOf([]))!
-    expect(fc.features).toEqual([])
-    const socket = strikesFromFeatures(fc, ARRIVED)
-    expect(socket).toEqual([])
-    const { strikes, stats } = mergeLightning([], socket)
-    expect(strikes).toEqual([])
-    expect(stats.socketTotal).toBe(0)
-    expect(stats.merged).toBe(0)
-  })
-
-  it('ignores a malformed frame entirely (no crash, no strikes)', () => {
-    const fc = parseLiveFrame('42["data_petir", {"data": "not json"}]')
-    expect(fc).toBeNull()
-    const { strikes } = mergeLightning([], [])
-    expect(strikes).toEqual([])
-  })
-
-  it('does not crash on a frame whose features are junk', () => {
-    // Deliberately malformed features from upstream.
-    const fc = { type: 'FeatureCollection', features: [null, {}, { properties: {} }] } as unknown as LightningFeatureCollection
-    expect(strikesFromFeatures(fc, ARRIVED)).toEqual([])
-  })
-
-  it('counts a socket strike with no usable time as dropped', () => {
-    const { strikes, stats } = mergeLightning([], [SOCKET({ time_utc: '', arrival_ms: Number.NaN })])
-    expect(strikes).toHaveLength(0)
-    expect(stats.droppedInvalid).toBe(1)
-    expect(stats.dropped).toBe(1)
-  })
-})
-
-describe('strikeColor', () => {
-  it('CG is gold, IC is pale, unknown keeps the gold', () => {
-    expect(strikeColor({ strike_type: 'CG' })).toBe('#FFD700')
-    expect(strikeColor({ strike_type: 'IC' })).toBe('#FFF3A3')
-    expect(strikeColor({})).toBe('#FFD700')
-  })
-
-  it('exposes the same constants it returns', () => {
-    expect(strikeColor({ strike_type: 'CG' })).toBe(CG_COLOR)
-    expect(strikeColor({ strike_type: 'IC' })).toBe(IC_COLOR)
-  })
-})
-
-describe('strikeDisplay', () => {
-  const base: LightningStrike = {
-    time_utc: '2026-11-28T12:21:15.000Z',
-    lat: -7.25,
-    lon: 112.75,
-    current_ka: 13.674,
-  }
-  const fmt = () => '19:21:15'
-
-  it('shows the arrival time for a socket strike', () => {
-    const [s] = strikesFromFeatures({ type: 'FeatureCollection', features: [feature(1, 13674, 112.75, -7.25)] }, ARRIVED)
-    // Arrival 12:44:20Z is 19:44:20 WIB; the formatter below is the real one.
-    const d = strikeDisplay(s!)
-    expect(d.time).toBe(new Date(ARRIVED).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
-    expect(d.time).not.toContain('2030')
-  })
-
-  it('socket-only strike: current only, polarity and type hidden', () => {
-    const d = strikeDisplay(base, fmt)
-    expect(d.detail).toBe('13.7 kA')
-    expect(d.polarity).toBe('')
-    expect(d.type).toBe('')
-    expect(d.time).toBe('19:21:15')
-  })
-
-  it('REST strike: current, polarity and the named type', () => {
-    const cg = strikeDisplay({ ...base, polarity: '+', strike_type: 'CG' }, fmt)
-    expect(cg.detail).toBe('13.7 kA · + polarity')
-    expect(cg.type).toBe('Cloud-to-ground')
-    const ic = strikeDisplay({ ...base, polarity: '-', strike_type: 'IC' }, fmt)
-    expect(ic.detail).toBe('13.7 kA · - polarity')
-    expect(ic.type).toBe('In-cloud')
-  })
-
-  it('never formats an ampere-scale current as kA', () => {
-    // The whole observed socket range, already converted.
-    for (const amps of [5471, 13674, 17357, 19429, 21622]) {
-      const d = strikeDisplay({ ...base, current_ka: socketCurrentToKa(amps) }, fmt)
-      expect(d.currentText).not.toContain(String(amps))
-      expect(Number(d.currentText.split(' ')[0])).toBeLessThan(22)
-    }
-  })
-
-  it('always shows exactly one decimal', () => {
-    expect(strikeDisplay({ ...base, current_ka: 5 }, fmt).currentText).toBe('5.0 kA')
-    expect(strikeDisplay({ ...base, current_ka: -42.25 }, fmt).currentText).toBe('-42.3 kA')
-    expect(strikeDisplay({ ...base, current_ka: 18.844 }, fmt).currentText).toBe('18.8 kA')
-  })
-
-  it('hides the type line for an unknown type but keeps the polarity line', () => {
-    const d = strikeDisplay({ ...base, polarity: '-', strike_type: 'XX' }, fmt)
-    expect(d.detail).toBe('13.7 kA · - polarity')
-    expect(d.type).toBe('')
-  })
-
-  it('tolerates a missing time', () => {
-    expect(strikeDisplay({ ...base, time_utc: '' }, fmt).time).toBe('—')
-  })
-})
-
-describe('REST poll schedule', () => {
-  // A fake timer pair, so the schedule is proven without waiting 5 minutes.
-  function fakeTimers() {
-    const intervals: { fn: () => void, ms: number, active: boolean }[] = []
-    return {
-      intervals,
-      timers: {
-        setInterval: (fn: () => void, ms: number) => {
-          const handle = { fn, ms, active: true }
-          intervals.push(handle)
-          return handle
-        },
-        clearInterval: (handle: unknown) => {
-          ;(handle as { active: boolean }).active = false
-        },
-      },
-    }
-  }
-
-  it('fetches once on enable, then every 5 minutes', () => {
-    expect(REST_REFRESH_MS).toBe(300_000)
-    const { intervals, timers } = fakeTimers()
-    let fetches = 0
-    const poller = createRestPoller(() => { fetches++ }, timers)
-    poller.start()
-    // One immediate fetch, before any interval has fired.
-    expect(fetches).toBe(1)
-    expect(intervals).toHaveLength(1)
-    expect(intervals[0]!.ms).toBe(300_000)
-    expect(poller.running()).toBe(true)
-    // Two interval ticks, two more fetches.
-    intervals[0]!.fn()
-    intervals[0]!.fn()
-    expect(fetches).toBe(3)
-  })
-
-  it('does not fetch again after disable', () => {
-    const { intervals, timers } = fakeTimers()
-    let fetches = 0
-    const poller = createRestPoller(() => { fetches++ }, timers)
-    poller.start()
-    expect(fetches).toBe(1)
-    const handle = intervals[0]!
-    poller.stop()
-    expect(poller.running()).toBe(false)
-    // The composable's stop path clears the interval, so the timer is gone.
-    expect(handle.active).toBe(false)
-    expect(fetches).toBe(1)
-  })
-
-  it('ignores a second start while already running', () => {
-    const { intervals, timers } = fakeTimers()
-    let fetches = 0
-    const poller = createRestPoller(() => { fetches++ }, timers)
-    poller.start()
-    poller.start()
-    // A toggle that is already on must not double the poll rate or the fetch.
-    expect(fetches).toBe(1)
-    expect(intervals).toHaveLength(1)
-  })
-
-  it('can be restarted after stop, fetching immediately again', () => {
-    const { intervals, timers } = fakeTimers()
-    let fetches = 0
-    const poller = createRestPoller(() => { fetches++ }, timers)
-    poller.start()
-    poller.stop()
-    poller.start()
-    expect(fetches).toBe(2)
-    expect(intervals).toHaveLength(2)
-    expect(intervals[1]!.ms).toBe(300_000)
-  })
-
-  it('is a no-op to stop when never started', () => {
-    const { intervals, timers } = fakeTimers()
-    const poller = createRestPoller(() => {}, timers)
-    expect(() => poller.stop()).not.toThrow()
-    expect(intervals).toHaveLength(0)
-  })
-})
 
 describe('nextReconnectDelayMs', () => {
   it('backs off from 3 s, doubling each consecutive failure, capped at 30 s', () => {
@@ -734,22 +352,6 @@ describe('nextReconnectDelayMs', () => {
   })
 })
 
-describe('shouldUseRestFallback', () => {
-  it('is true while the socket is down or not yet delivering', () => {
-    expect(shouldUseRestFallback({ connected: false, hasData: false, failures: 1 })).toBe(true)
-    expect(shouldUseRestFallback({ connected: true, hasData: false, failures: 0 })).toBe(true)
-  })
-
-  it('is false once the socket is connected and delivering data', () => {
-    expect(shouldUseRestFallback({ connected: true, hasData: true, failures: 0 })).toBe(false)
-  })
-
-  it('is true again after too many consecutive failures', () => {
-    const atLimit = { connected: true, hasData: true, failures: WS_CONSECUTIVE_FAILURE_LIMIT }
-    expect(shouldUseRestFallback(atLimit)).toBe(true)
-    expect(shouldUseRestFallback({ ...atLimit, failures: WS_CONSECUTIVE_FAILURE_LIMIT - 1 })).toBe(false)
-  })
-})
 
 describe('liveSocketUrl', () => {
   it('switches https to wss and http to ws, appending the live path', () => {
@@ -758,21 +360,3 @@ describe('liveSocketUrl', () => {
   })
 })
 
-describe('restErrorMessage', () => {
-  it('uses the Error message', () => {
-    expect(restErrorMessage(new Error('fetch failed'))).toBe('fetch failed')
-    expect(restErrorMessage(new Error('502 Bad Gateway'))).toBe('502 Bad Gateway')
-  })
-
-  it('uses a thrown string as-is', () => {
-    expect(restErrorMessage('network down')).toBe('network down')
-  })
-
-  it('never reports an empty message', () => {
-    expect(restErrorMessage(new Error(''))).toBe('REST lightning fetch failed')
-    expect(restErrorMessage(new Error('   '))).toBe('REST lightning fetch failed')
-    expect(restErrorMessage(undefined)).toBe('REST lightning fetch failed')
-    expect(restErrorMessage(null)).toBe('REST lightning fetch failed')
-    expect(restErrorMessage({ status: 500 })).toBe('REST lightning fetch failed')
-  })
-})
