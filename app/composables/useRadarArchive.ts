@@ -6,6 +6,7 @@ import type { Ref } from 'vue'
 import type { RadarFrame } from './useRadarApi'
 import { useRadarApi } from './useRadarApi'
 import { withRetry } from './useRadarFetch'
+import { archiveResolution, archiveWindow } from '~/lib/archiveWindow'
 import { withCorsReadableFrame } from '~/lib/radarFrameUrl'
 
 interface ArchiveEnvelope {
@@ -18,6 +19,16 @@ interface ArchiveEnvelope {
 export type RangeOption = '1h' | '6h' | '24h'
 
 const RANGE_HOURS: Record<RangeOption, number> = { '1h': 1, '6h': 6, '24h': 24 }
+
+// The proxy drops a share of requests (Cloudflare 1102), more than one retry can
+// ride out: waits of 1, 2 and 4 s.
+const ARCHIVE_ATTEMPTS = 4
+const ARCHIVE_RETRY_MS = 1000
+
+// Shared by every caller (the map and the time-range bar), so the newest request
+// supersedes the others whoever made it. Requests only happen in the browser.
+let inflight: AbortController | null = null
+let latestToken = 0
 
 export const useRadarArchive = () => {
   const { base, product: productRef, resolution, stations } = useRadarApi()
@@ -32,21 +43,6 @@ export const useRadarArchive = () => {
   const loading = useState<boolean>('radar:archive:loading', () => false)
   const error = useState<string | null>('radar:archive:error', () => null)
   const lastFetchKey = useState<string | null>('radar:archive:key', () => null)
-
-  let inflight: AbortController | null = null
-  let latestToken = 0
-
-  // Window bounds: archive is the most recent `range` hours ending at
-  // `endUtc` (or "now" if not set). Clamp the start to the proxy's 48h
-  // rule — anything earlier returns 400 and we don't want to retry.
-  function windowFor(option: RangeOption, endsAt: Date): { start: Date, end: Date } {
-    const end = new Date(endsAt)
-    end.setUTCSeconds(0, 0)
-    const start = new Date(end.getTime() - RANGE_HOURS[option] * 3_600_000)
-    const earliest = new Date(Date.now() - 48 * 3_600_000)
-    if (start < earliest) start.setTime(earliest.getTime())
-    return { start, end }
-  }
 
   function compact(date: Date): string {
     return `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}${String(date.getUTCDate()).padStart(2, '0')}${String(date.getUTCHours()).padStart(2, '0')}${String(date.getUTCMinutes()).padStart(2, '0')}`
@@ -96,19 +92,25 @@ export const useRadarArchive = () => {
     const token = ++latestToken
     const station = stationId.value
     const code = productRef.value
-    const endsAt = parseUtcMinute(endUtc.value) ?? new Date()
-    const { start, end } = windowFor(range.value, endsAt)
-    const startCompact = compact(start)
+    const size = archiveResolution(resolution.value)
+    const now = Date.now()
+    const { startMs, endMs } = archiveWindow(RANGE_HOURS[range.value], parseUtcMinute(endUtc.value)?.getTime() ?? now, now)
+    const end = new Date(endMs)
+    const startCompact = compact(new Date(startMs))
     const endCompact = compact(end)
-    const key = `${station}:${code}:${startCompact}:${endCompact}`
-    if (key === lastFetchKey.value && frames.value.length) return
+    const key = `${station}:${code}:${size}:${startCompact}:${endCompact}`
+    if (key === lastFetchKey.value && frames.value.length) {
+      loading.value = false
+      error.value = null
+      return
+    }
     loading.value = true
     error.value = null
     try {
-      const params = new URLSearchParams({ product: code, start: startCompact, end: endCompact, resolution: resolution.value })
+      const params = new URLSearchParams({ product: code, start: startCompact, end: endCompact, resolution: size })
       const res = await withRetry(
         () => $fetch<ArchiveEnvelope>(`${base}/api/archive/${station}?${params}`, { signal: ac.signal, retry: false }),
-        { signal: ac.signal },
+        { signal: ac.signal, attempts: ARCHIVE_ATTEMPTS, baseDelayMs: ARCHIVE_RETRY_MS },
       )
       // A newer request superseded this one: drop the result entirely.
       if (token !== latestToken) return
@@ -117,11 +119,11 @@ export const useRadarArchive = () => {
       endUtc.value = (data?.end_utc ?? end.toISOString()).replace(/[-:]/g, '').slice(0, 12)
       frames.value = (data?.frames ?? []).map(withCorsReadableFrame)
       lastFetchKey.value = key
-    } catch (e) {
+    } catch {
       // A superseded request must never touch state, otherwise its catch
       // would clear frames the newer request already stored.
       if (token !== latestToken) return
-      error.value = e instanceof Error ? e.message : 'archive request failed'
+      error.value = 'Couldn’t load the archive.'
       frames.value = []
     } finally {
       if (token === latestToken) loading.value = false
@@ -130,7 +132,9 @@ export const useRadarArchive = () => {
   }
 
   function clear() {
+    latestToken++
     inflight?.abort()
+    loading.value = false
     frames.value = []
     endUtc.value = null
     lastFetchKey.value = null

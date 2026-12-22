@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { geoDistanceKm, groupStationsByRange, STATION_RADIUS_KM } from './geo'
+import { geoDistanceKm, nearestPoint, groupStationsByRange, STATION_RADIUS_KM } from './geo'
 
 const s = (id: string, lat: number, lon: number) => ({ id, name: id, lat, lon })
 
@@ -60,5 +60,17 @@ describe('groupStationsByRange', () => {
     const r = groupStationsByRange([], { lat: 0, lon: 0 })
     expect(r.inRange).toEqual([])
     expect(r.other).toEqual([])
+  })
+})
+
+describe('nearestPoint', () => {
+  const sites = [{ id: 'BAN', lon: 114.76, lat: -3.44 }, { id: 'SBY', lon: 112.78, lat: -7.37 }]
+
+  it('picks the site closest to the position', () => {
+    expect(nearestPoint(sites, 111.5, -7.5)?.id).toBe('SBY')
+  })
+
+  it('returns null when there are no sites', () => {
+    expect(nearestPoint([], 111.5, -7.5)).toBeNull()
   })
 })

@@ -15,6 +15,9 @@ const ranges: { value: RangeOption, label: string, hours: number }[] = [
   { value: '24h', label: '24 h', hours: 24 },
 ]
 
+// The archive holds one station at a time, so say which.
+const stationName = computed(() => archive.stations.value.find(s => s.id === archive.stationId.value)?.name)
+
 const startUtcMs = computed(() => {
   const end = parseCompact(archive.endUtc.value) ?? new Date()
   const opt = ranges.find(r => r.value === archive.range.value)
@@ -98,7 +101,14 @@ const dateInput = computed({
           @click="archive.setRange(r.value)"
         >{{ r.label }}</button>
       </div>
+      <span v-if="stationName" class="shrink-0 rounded-full bg-foreground/10 px-1.5 py-0.5 font-medium">{{ stationName }}</span>
       <span class="hidden truncate text-[10px] text-foreground/70 sm:inline">{{ agoLabel }}</span>
+      <span v-if="archive.loading.value" role="status" class="shrink-0 text-foreground/70">Loading…</span>
+      <template v-else-if="archive.error.value">
+        <span role="alert" class="shrink-0 text-destructive">{{ archive.error.value }}</span>
+        <button type="button" class="shrink-0 rounded-full border border-border/60 px-1.5 py-0.5 hover:bg-foreground/10" @click="archive.fetch()">Retry</button>
+      </template>
+      <span v-else-if="archive.stationId.value && !archive.frames.value.length" role="status" class="shrink-0 text-foreground/70">No frames</span>
       <div class="flex shrink-0 items-center gap-0.5">
         <button type="button" aria-label="Step 1 hour earlier" class="rounded-full border border-border/60 px-1.5 py-0.5 text-[10px] hover:bg-foreground/10" @click="archive.shift(-60)">−1h</button>
         <button type="button" aria-label="Step 1 hour later" class="rounded-full border border-border/60 px-1.5 py-0.5 text-[10px] hover:bg-foreground/10" @click="archive.shift(60)">+1h</button>

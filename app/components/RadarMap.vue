@@ -64,13 +64,15 @@ import {
 import { createDebouncer, frameForVcut, pickVcutTime } from '~/lib/vcutTime'
 import { POLL_BATCH_MAX, pollBatch, staleIds } from '~/lib/radarPoll'
 import { useRadarArchive } from '~/composables/useRadarArchive'
+import { createImageQueue } from '~/lib/imageQueue'
+import { archiveResolution } from '~/lib/archiveWindow'
 import { RADAR_SCALES, radarProductInfo } from '~/composables/radarProducts'
 import { mosaicIndexEdge, mosaicPaletteFor, productHasAnnotations } from '~/lib/radarMosaic'
 import { useRadarTimeline } from '~/composables/useRadarTimeline'
 import { getCachedLocation, lookupUserLocation, inCoverage } from '~/composables/useUserLocation'
 import type { UserLocation } from '~/composables/useUserLocation'
 import RadarStationPicker from '~/components/RadarStationPicker.vue'
-import { geoDistanceKm, STATION_RADIUS_KM } from '~/lib/geo'
+import { geoDistanceKm, nearestPoint, STATION_RADIUS_KM } from '~/lib/geo'
 import { createBitmapScaler, useRadarCanvasOverlay, BITMAP_DEFAULT_EDGE, type RadarOverlayStation } from '~/composables/useRadarCanvasOverlay'
 import { HoverCardRoot, HoverCardContent, HoverCardPortal, HoverCardTrigger } from 'reka-ui'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '~/components/ui/dialog'
@@ -1261,7 +1263,9 @@ function touch(url: string) {
 // repeat request for a URL that is queued or in flight returns that same
 // entry, so the network sees exactly one request per URL.
 const MAX_INFLIGHT = 6
-const queue: string[] = []
+const queue = createImageQueue()
+// Archive frame urls: the only queued loads that may be given up.
+const archiveUrls = new Set<string>()
 let inFlight = 0
 
 // Radar frames come from darma-bucket-proxy.lleans.dev, where Cloudflare
@@ -1363,7 +1367,7 @@ function startLoad(url: string, entry: CacheEntry) {
 
 // Kick the queue: start any queued URL whose entry still exists.
 function pumpQueue() {
-  while (inFlight < MAX_INFLIGHT && queue.length > 0) {
+  while (inFlight < MAX_INFLIGHT) {
     const url = queue.shift()
     if (!url) break
     const entry = imageCache.get(url)
@@ -1807,19 +1811,23 @@ watch([mode, () => archive.frames.value], () => {
 
 // Mode change re-keys the timeline so the playhead jumps to the first
 // frame of the new source. Switching to archive uses the picked station
-// (or the first one in the live data) as the anchor.
+// (or the one nearest the middle of the map) as the anchor.
 watch(mode, (next) => {
   if (next === 'archive') {
-    const id = selectedStationId.value ?? Object.keys(productsByStation.value)[0] ?? null
+    const centre = map?.getCenter()
+    const id = selectedStationId.value
+      ?? (centre ? nearestPoint(stations.value, centre.lng, centre.lat)?.id : null)
+      ?? null
     if (id) void archive.setStation(id)
   } else {
     archive.clear()
   }
   seek(0)
 })
-// Product / station changes refetch the picked archive window.
-watch([() => product.value, () => selectedStationId.value], ([, station]) => {
-  if (mode.value === 'archive' && station) void archive.setStation(station)
+// Product, station and image size changes refetch the picked archive window.
+watch([() => product.value, () => selectedStationId.value, () => archiveResolution(resolution.value)], ([, station]) => {
+  const id = station ?? archive.stationId.value
+  if (mode.value === 'archive' && id) void archive.setStation(id)
 })
 
 // Any interaction with the map (drag, zoom, wheel, touch, keys) freezes the
@@ -1936,16 +1944,22 @@ function targetFrameFor(stationId: string, index: number): RadarFrame | null {
 }
 
 function warmVisible() {
-  for (const id of visibleIds.value) {
-    if (isStaleLive(id)) continue
-    for (let off = 0; off <= WARM_AHEAD; off++) {
+  // Playhead frames of every station first, then the ones after them.
+  const wanted: string[] = []
+  for (let off = 0; off <= WARM_AHEAD; off++) {
+    for (const id of visibleIds.value) {
+      if (isStaleLive(id)) continue
       const f = targetFrameFor(id, frameIdx.value + off)
-      if (f?.url) {
-        if (f.url_original) proxyFallbacks.set(f.url, f.url_original)
-        loadImage(f.url)
-      }
+      if (!f?.url) continue
+      if (f.url_original) proxyFallbacks.set(f.url, f.url_original)
+      if (mode.value === 'archive') archiveUrls.add(f.url)
+      wanted.push(f.url)
+      loadImage(f.url)
     }
   }
+  // A queued entry that is dropped has to leave the cache too, or loadImage()
+  // would treat it as on its way and never request it again.
+  for (const url of queue.prioritize(wanted, u => !archiveUrls.has(u))) imageCache.delete(url)
 }
 watch([visibleIds, productsByStation, frameIdx, mode, () => archive.frames.value], warmVisible)
 
@@ -2039,13 +2053,9 @@ function stationHasNoData(stationId: string): boolean {
   const target = targetFrameFor(stationId, frameIdx.value)
   if (!target?.url) return true
   if (/\/nodata\.png(?:$|\?)/i.test(target.url_original ?? target.url)) return true
-  if (mode.value !== 'live') {
-    const targetTime = Date.parse(target.time_utc)
-    const frames = stationFrames(stationId)
-    const newest = frames.length ? frameTime(frames[frames.length - 1]!) : null
-    if (!newest || !Number.isFinite(targetTime)) return true
-    return targetTime - newest > LIVE_WINDOW_MS
-  }
+  // An archive frame stands on its own: a live feed that failed to load says
+  // nothing about it.
+  if (mode.value !== 'live') return false
   return isStaleLive(stationId)
 }
 
@@ -2580,7 +2590,7 @@ const tzAbbrev = computed(() => {
     <!-- Product + station pickers. They live inside the card (bottom-left,
          above the scrubber), so they scroll away with the map instead of
          following the viewport. -->
-    <div class="absolute bottom-[10.5rem] left-3 z-10 flex items-center gap-2 sm:bottom-[5.25rem] sm:left-4">
+    <div class="absolute bottom-[10.5rem] left-3 z-10 flex items-center gap-2 sm:left-4" :class="mode === 'archive' ? 'sm:bottom-[8.25rem]' : 'sm:bottom-[5.25rem]'">
       <RadarProductPicker :model-value="product" @update:model-value="setProduct" />
       <RadarStationPicker :stations="stations" :anchor="activeAnchor" :model-value="selectedStationId" @update:model-value="pickStation" />
     </div>
@@ -2588,7 +2598,7 @@ const tzAbbrev = computed(() => {
     <!-- Status chip + colour key, bottom-right above the scrubber. The chip
          sits on the legend's left in the same row; both disappear entirely
          when there is nothing to report. -->
-    <div class="pointer-events-none absolute bottom-[13rem] right-3 z-10 flex items-end gap-2 sm:bottom-[5.25rem] sm:right-4">
+    <div class="pointer-events-none absolute bottom-[13rem] right-3 z-10 flex items-end gap-2 sm:right-4" :class="mode === 'archive' ? 'sm:bottom-[8.25rem]' : 'sm:bottom-[5.25rem]'">
       <RadarStatusIndicator
         :loading="productsLoading > 0 || imagesInFlight > 0"
         :count="inFlightTotal"
@@ -2708,7 +2718,7 @@ const tzAbbrev = computed(() => {
         min="0"
         :max="Math.max(0, totalFrames - 1)"
         :value="frameIdx"
-        :class="['radar-scrubber-pill order-last min-w-0 grow basis-full sm:order-none sm:basis-0', isSafari ? 'thumb-pill' : '']"
+        :class="['radar-scrubber-pill order-last min-w-0 grow basis-full', mode === 'archive' ? '' : 'sm:order-none sm:basis-0', isSafari ? 'thumb-pill' : '']"
         @pointerenter="hold()"
         @pointermove="hold()"
         @input="handleSeek"
