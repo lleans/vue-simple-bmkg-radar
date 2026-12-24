@@ -116,29 +116,24 @@ const labelClass =
                   <Check class="size-3.5" />
                 </ComboboxItemIndicator>
                 <span class="w-10 shrink-0 font-mono font-medium">{{ s.id }}</span>
-                <a
-                  v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)"
-                  :href="googleMapsUrl(s)"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  tabindex="-1"
-                  title="Open station location in Google Maps"
-                  :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
-                  class="group/maplink inline-flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                  @pointerdown.stop
-                  @click.stop
-                >
-                  <span class="truncate underline-offset-2 group-hover/maplink:underline">{{ s.name }}</span>
-                  <span
-                    aria-hidden="true"
-                    class="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground/75 opacity-0 transition-[opacity,color] group-hover/item:opacity-100 group-data-[highlighted]/item:opacity-100 group-hover/maplink:text-foreground"
+                <span class="min-w-0 truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
+                <span class="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
+                  <span class="text-[11px] tabular-nums text-muted-foreground">{{ Math.round(s.distKm) }} km</span>
+                  <a
+                    v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)"
+                    :href="googleMapsUrl(s)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    tabindex="-1"
+                    title="Open station location in Google Maps"
+                    :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
+                    class="inline-flex shrink-0 items-center rounded-md p-1 text-muted-foreground/70 transition-[opacity,color,background-color] hover:bg-foreground/10 hover:text-foreground [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/item:opacity-100 [@media(hover:hover)]:group-data-[highlighted]/item:opacity-100"
+                    @pointerdown.stop
+                    @click.stop
                   >
-                    <MapPin class="size-3" />
                     <ExternalLink class="size-3" />
-                  </span>
-                </a>
-                <span v-else class="truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
-                <span class="ml-auto shrink-0 pl-2 text-[11px] tabular-nums text-muted-foreground">{{ Math.round(s.distKm) }} km</span>
+                  </a>
+                </span>
               </ComboboxItem>
             </ComboboxGroup>
             <ComboboxGroup v-if="grouped.other.length">
@@ -154,28 +149,22 @@ const labelClass =
                   <Check class="size-3.5" />
                 </ComboboxItemIndicator>
                 <span class="w-10 shrink-0 font-mono font-medium">{{ s.id }}</span>
-                <a
-                  v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)"
-                  :href="googleMapsUrl(s)"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  tabindex="-1"
-                  title="Open station location in Google Maps"
-                  :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
-                  class="group/maplink inline-flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                  @pointerdown.stop
-                  @click.stop
-                >
-                  <span class="truncate underline-offset-2 group-hover/maplink:underline">{{ s.name }}</span>
-                  <span
-                    aria-hidden="true"
-                    class="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground/75 opacity-0 transition-[opacity,color] group-hover/item:opacity-100 group-data-[highlighted]/item:opacity-100 group-hover/maplink:text-foreground"
+                <span class="min-w-0 truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
+                <span v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)" class="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
+                  <a
+                    :href="googleMapsUrl(s)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    tabindex="-1"
+                    title="Open station location in Google Maps"
+                    :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
+                    class="inline-flex shrink-0 items-center rounded-md p-1 text-muted-foreground/70 transition-[opacity,color,background-color] hover:bg-foreground/10 hover:text-foreground [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/item:opacity-100 [@media(hover:hover)]:group-data-[highlighted]/item:opacity-100"
+                    @pointerdown.stop
+                    @click.stop
                   >
-                    <MapPin class="size-3" />
                     <ExternalLink class="size-3" />
-                  </span>
-                </a>
-                <span v-else class="truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
+                  </a>
+                </span>
               </ComboboxItem>
             </ComboboxGroup>
           </template>
@@ -191,28 +180,22 @@ const labelClass =
                 <Check class="size-3.5" />
               </ComboboxItemIndicator>
               <span class="w-10 shrink-0 font-mono font-medium">{{ s.id }}</span>
-              <a
-                v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)"
-                :href="googleMapsUrl(s)"
-                target="_blank"
-                rel="noopener noreferrer"
-                tabindex="-1"
-                title="Open station location in Google Maps"
-                :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
-                class="group/maplink inline-flex min-w-0 items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
-                @pointerdown.stop
-                @click.stop
-              >
-                <span class="truncate underline-offset-2 group-hover/maplink:underline">{{ s.name }}</span>
-                <span
-                  aria-hidden="true"
-                  class="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground/75 opacity-0 transition-[opacity,color] group-hover/item:opacity-100 group-data-[highlighted]/item:opacity-100 group-hover/maplink:text-foreground"
+              <span class="min-w-0 truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
+              <span v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)" class="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
+                <a
+                  :href="googleMapsUrl(s)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  tabindex="-1"
+                  title="Open station location in Google Maps"
+                  :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
+                  class="inline-flex shrink-0 items-center rounded-md p-1 text-muted-foreground/70 transition-[opacity,color,background-color] hover:bg-foreground/10 hover:text-foreground [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/item:opacity-100 [@media(hover:hover)]:group-data-[highlighted]/item:opacity-100"
+                  @pointerdown.stop
+                  @click.stop
                 >
-                  <MapPin class="size-3" />
                   <ExternalLink class="size-3" />
-                </span>
-              </a>
-              <span v-else class="truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
+                </a>
+              </span>
             </ComboboxItem>
           </template>
         </ComboboxViewport>
