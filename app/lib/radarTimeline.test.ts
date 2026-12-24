@@ -14,6 +14,8 @@ import {
   refreshCacheQuery,
   canAdvance,
   indexOfFrameTime,
+  isScanAhead,
+  nextLiveWindowEnd,
   initialPassState,
   nextIndex,
   newestTimeMs,
@@ -374,6 +376,38 @@ describe('live window follows a newer scan', () => {
 
   it('keeps the window end when there is no scan (0)', () => {
     expect(advanceLiveWindowEnd(T0, 0)).toBe(T0)
+  })
+})
+
+describe('one station with a wrong clock does not move the live window', () => {
+  const NOW = T0 + 8 * MIN
+
+  it('ignores a scan dated in the future (BMA, 2026-12-24: 88 minutes ahead)', () => {
+    expect(nextLiveWindowEnd(0, [T0, NOW + 88 * MIN], NOW)).toBe(T0)
+    expect(nextLiveWindowEnd(T0 - 10 * MIN, [T0, NOW + 88 * MIN], NOW)).toBe(T0)
+  })
+
+  it('allows a few minutes of clock difference', () => {
+    expect(nextLiveWindowEnd(T0, [NOW + 5 * MIN], NOW)).toBe(NOW + 5 * MIN)
+    expect(isScanAhead(NOW + 5 * MIN, NOW)).toBe(false)
+    expect(isScanAhead(NOW + 5 * MIN + 1, NOW)).toBe(true)
+  })
+
+  it('comes back when the window already ends in the future', () => {
+    expect(nextLiveWindowEnd(NOW + 88 * MIN, [T0, NOW + 88 * MIN], NOW)).toBe(T0)
+  })
+
+  it('still shows frames when every scan is ahead (this device\'s clock is slow)', () => {
+    expect(nextLiveWindowEnd(0, [NOW + 60 * MIN, NOW + 70 * MIN], NOW)).toBe(NOW + 70 * MIN)
+  })
+
+  it('keeps future frames for a forecast product', () => {
+    expect(nextLiveWindowEnd(T0, [T0, NOW + 180 * MIN], NOW, true)).toBe(NOW + 180 * MIN)
+  })
+
+  it('keeps the window end when there are no scans', () => {
+    expect(nextLiveWindowEnd(T0, [], NOW)).toBe(T0)
+    expect(nextLiveWindowEnd(NOW + 88 * MIN, [], NOW)).toBe(NOW + 88 * MIN)
   })
 })
 

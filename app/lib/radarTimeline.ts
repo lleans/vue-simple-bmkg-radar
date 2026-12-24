@@ -77,6 +77,39 @@ export function advanceLiveWindowEnd(currentEndMs: number, newestScanMs: number)
   return newestScanMs > currentEndMs ? newestScanMs : currentEndMs
 }
 
+/** How far ahead of this device's clock a scan may be dated and still be trusted. */
+export const MAX_SCAN_AHEAD_MS = 5 * 60_000
+
+/** True when a scan time is too far in the future to be a real observation. */
+export function isScanAhead(scanMs: number, nowMs: number): boolean {
+  return scanMs > nowMs + MAX_SCAN_AHEAD_MS
+}
+
+/**
+ * The next end of the live window, given every loaded scan time. BMKG sometimes
+ * dates one station's scans in the future (BMA by 88 minutes on 2026-12-24).
+ * Following those would leave every healthy station over an hour behind, and so
+ * marked "No data". They are ignored, and a window already ending in the future
+ * comes back. If every scan is ahead, this device's clock is slow, so they are
+ * used as they are. `forecast` is for products whose frames are meant to be ahead.
+ */
+export function nextLiveWindowEnd(
+  currentEndMs: number,
+  scanTimesMs: Iterable<number>,
+  nowMs: number,
+  forecast = false,
+): number {
+  let newest = 0
+  let newestTrusted = 0
+  for (const t of scanTimesMs) {
+    if (t > newest) newest = t
+    if ((forecast || !isScanAhead(t, nowMs)) && t > newestTrusted) newestTrusted = t
+  }
+  if (!newest) return currentEndMs
+  const current = !forecast && isScanAhead(currentEndMs, nowMs) ? 0 : currentEndMs
+  return advanceLiveWindowEnd(current, newestTrusted || newest)
+}
+
 // --- Refresh on tab return and the periodic poll ---------------------------
 
 /**
