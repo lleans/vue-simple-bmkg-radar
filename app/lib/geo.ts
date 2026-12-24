@@ -50,3 +50,8 @@ export function nearestPoint<T extends GeoPoint>(points: readonly T[], lon: numb
   }
   return best
 }
+
+/** Google Maps search URL centered on the given coordinates. */
+export function googleMapsUrl(point: GeoPoint): string {
+  return `https://www.google.com/maps/search/?api=1&query=${point.lat},${point.lon}`
+}
