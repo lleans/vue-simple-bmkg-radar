@@ -45,7 +45,8 @@ import {
   writeBoolPref,
 } from '~/lib/lightningPrefs'
 import {
-  advanceLiveWindowEnd,
+  isScanAhead,
+  nextLiveWindowEnd,
   shouldPollRadar,
   shouldRefetchOnReturn,
   shouldRefreshLightningOnReturn,
@@ -1669,27 +1670,30 @@ function frameTime(frame: RadarFrame): number | null {
 // same array index across stations (the source of mismatched/blank moments).
 const liveWindowEnd = ref(0)
 const liveWindowCaptured = ref(false)
-// The newest scan time across every cached station product (0 when none).
-function newestProductTime(): number {
-  let newest = 0
+// STEPS is a forecast: its frames are meant to be dated in the future.
+const isForecastProduct = () => product.value === 'STEPS'
+// The scan times of every cached station product.
+function productScanTimes(): number[] {
+  const times: number[] = []
   for (const p of Object.values(productsByStation.value)) {
     for (const f of p?.last_hour ?? []) {
       const t = frameTime(f)
-      if (t && t > newest) newest = t
+      if (t) times.push(t)
     }
   }
-  return newest
+  return times
 }
 watch(productsByStation, () => {
   // Capture the live window once, when the first viewport feed arrives. Do not
   // move the timeline as the user pans into a station with a slightly newer
   // scan; stations align to this one-hour clock and hold their last available
   // frame between their own scans. The window ends at the newest scan, which
-  // moves forward only (see advanceLiveWindowEnd).
-  if (liveWindowCaptured.value) return
-  const newest = newestProductTime()
-  if (newest) {
-    liveWindowEnd.value = advanceLiveWindowEnd(0, newest)
+  // moves forward only, unless it ended up in the future (see nextLiveWindowEnd).
+  const ahead = !isForecastProduct() && isScanAhead(liveWindowEnd.value, Date.now())
+  if (liveWindowCaptured.value && !ahead) return
+  const end = nextLiveWindowEnd(0, productScanTimes(), Date.now(), isForecastProduct())
+  if (end) {
+    liveWindowEnd.value = end
     liveWindowCaptured.value = true
   }
 }, { immediate: true })
@@ -1738,7 +1742,7 @@ const RADAR_POLL_MS = 60_000
 // Live mode only: the window follows the newest scan. Other modes keep their window.
 function advanceLiveWindowToNewest() {
   if (mode.value !== 'live') return
-  liveWindowEnd.value = advanceLiveWindowEnd(liveWindowEnd.value, newestProductTime())
+  liveWindowEnd.value = nextLiveWindowEnd(liveWindowEnd.value, productScanTimes(), Date.now(), isForecastProduct())
 }
 
 // Only the stations in view, and at most POLL_BATCH_MAX of them per refresh,
