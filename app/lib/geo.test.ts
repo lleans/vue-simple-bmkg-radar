@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { geoDistanceKm, nearestPoint, groupStationsByRange, STATION_RADIUS_KM } from './geo'
+import { geoDistanceKm, nearestPoint, groupStationsByRange, googleMapsUrl, STATION_RADIUS_KM } from './geo'
 
 const s = (id: string, lat: number, lon: number) => ({ id, name: id, lat, lon })
 
@@ -72,5 +72,22 @@ describe('nearestPoint', () => {
 
   it('returns null when there are no sites', () => {
     expect(nearestPoint([], 111.5, -7.5)).toBeNull()
+  })
+})
+
+describe('googleMapsUrl', () => {
+  it('builds a Google Maps search URL for Indonesian BMKG station coordinates', () => {
+    expect(googleMapsUrl({ lat: -6.1222, lon: 106.6539 })).toBe(
+      'https://www.google.com/maps/search/?api=1&query=-6.1222,106.6539',
+    )
+  })
+
+  it('handles positive and zero coordinates', () => {
+    expect(googleMapsUrl({ lat: 5.5, lon: 95.3 })).toBe(
+      'https://www.google.com/maps/search/?api=1&query=5.5,95.3',
+    )
+    expect(googleMapsUrl({ lat: 0, lon: 0 })).toBe(
+      'https://www.google.com/maps/search/?api=1&query=0,0',
+    )
   })
 })
