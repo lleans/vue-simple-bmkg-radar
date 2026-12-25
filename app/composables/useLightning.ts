@@ -36,6 +36,8 @@ import {
   type SocketWindow,
 } from '../lib/lightningLive'
 import { parseLightningSensors, type LightningSensor } from '../lib/lightningSensors'
+import { lightningUnavailable } from '../lib/lightningAvailability'
+import { computed } from 'vue'
 
 export type { LightningStrike, MergeStats, LightningSensor }
 
@@ -90,6 +92,10 @@ export const useLightning = () => {
   // fetch succeeded. A failed poll used to be invisible: the map simply kept
   // the previous strikes with no sign that the feed had stopped answering.
   const restError = useState<string | null>('lightning:restError', () => null)
+  // How many strikes the last SUCCESSFUL REST fetch carried, or null before one
+  // has succeeded since the layer was switched on. restStrikes itself is not
+  // reactive, so the "empty feed" check reads this mirror instead.
+  const restStrikeCount = useState<number | null>('lightning:restStrikeCount', () => null)
   // The current socket window, mirrored so callers (the sound cue) can react
   // to NEW realtime strikes only, without REST polls looking like new strikes.
   const socketStrikes = useState<LightningStrike[]>('lightning:socketStrikes', () => [])
@@ -111,6 +117,15 @@ export const useLightning = () => {
   // When the last REST fetch started (ms since epoch), or null before any. The
   // tab-return check reads it to refresh REST only when it is 5 minutes old.
   const lastRestAt = useState<number | null>('lightning:lastRestAt', () => null)
+  // True when the feed is down (see lib/lightningAvailability.ts): the layer is
+  // on, no socket strikes are on screen, and the last REST check failed or came
+  // back empty. The notice and the toggle's hover card read it.
+  const unavailable = computed(() => lightningUnavailable({
+    enabled: enabled.value,
+    restError: restError.value,
+    restStrikeCount: restStrikeCount.value,
+    socketCount: socketStrikes.value.length,
+  }))
 
   function liveState(): LiveSocketState {
     return { connected, hasData, failures }
@@ -139,6 +154,7 @@ export const useLightning = () => {
       // The layer may have been switched off while the request was in flight.
       if (enabled.value && res?.ok) {
         restStrikes = res.data?.strikes ?? []
+        restStrikeCount.value = restStrikes.length
         // The feed answered again: the previous failure is over.
         restError.value = null
         rebuild()
@@ -267,6 +283,9 @@ export const useLightning = () => {
   function startAutoRefresh() {
     stopAutoRefresh()
     if (!enabled.value) return
+    // A fresh start is a fresh first check: no failure or count from before it.
+    restError.value = null
+    restStrikeCount.value = null
     // REST: one fetch now, then every 5 minutes (the proxy caches it for 300 s,
     // so a shorter interval only re-reads the same payload). The poller also
     // serves as the socket-down fallback, on that same schedule.
@@ -291,6 +310,7 @@ export const useLightning = () => {
     sensors.value = []
     mergeStats.value = null
     restError.value = null
+    restStrikeCount.value = null
   }
 
   if (!watching) {
@@ -314,6 +334,7 @@ export const useLightning = () => {
     enabled,
     loading,
     restError,
+    unavailable,
     mergeStats,
     lastRestAt,
     fetchLightning,

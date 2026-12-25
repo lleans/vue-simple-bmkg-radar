@@ -286,3 +286,146 @@ describe('useLightning — the socket sensor list', () => {
     expect(sensors.value).toEqual([])
   })
 })
+
+// --- The unavailable notice ------------------------------------------------
+//
+// `unavailable` is the reactive answer to "is the feed down?". These tests
+// switch the layer on through the real watch, so the first REST check runs
+// the way it does in the app (startAutoRefresh fetches once up front).
+
+/** Lets the pending $fetch promise chain settle. */
+function flushPromises() {
+  return new Promise(resolve => setTimeout(resolve, 0))
+}
+
+describe('useLightning — unavailable', () => {
+  beforeEach(() => {
+    fetchMock.mockReset()
+    fetchMock.mockResolvedValue(envelope([]))
+    FakeSocket.last = null
+    resetLayer()
+  })
+
+  it('is false while the layer is off', () => {
+    const { unavailable } = useLightning()
+    expect(unavailable.value).toBe(false)
+  })
+
+  it('stays false while the first REST check is still in flight', async () => {
+    let finish: (value: unknown) => void = () => {}
+    fetchMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const { unavailable, enabled } = useLightning()
+    enabled.value = true
+    flushWatchers()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(unavailable.value).toBe(false)
+    finish(envelope([]))
+    await flushPromises()
+    // The check finished with no strikes, so the notice now applies.
+    expect(unavailable.value).toBe(true)
+  })
+
+  it('turns on when the first REST check fails with no socket strikes', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    fetchMock.mockRejectedValueOnce(new Error('502 Bad Gateway'))
+    const { unavailable, enabled } = useLightning()
+    enabled.value = true
+    flushWatchers()
+    await flushPromises()
+    expect(unavailable.value).toBe(true)
+    warn.mockRestore()
+  })
+
+  it('turns on when the last REST check succeeded with zero strikes', async () => {
+    const { unavailable, enabled } = useLightning()
+    enabled.value = true
+    flushWatchers()
+    await flushPromises()
+    expect(unavailable.value).toBe(true)
+  })
+
+  it('stays off when REST failed but the socket delivers strikes', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    fetchMock.mockRejectedValueOnce(new Error('502 Bad Gateway'))
+    const { unavailable, enabled } = useLightning()
+    enabled.value = true
+    flushWatchers()
+    await flushPromises()
+    expect(unavailable.value).toBe(true)
+    FakeSocket.last!.onopen?.()
+    FakeSocket.last!.push(frame(null))
+    expect(unavailable.value).toBe(false)
+    warn.mockRestore()
+  })
+
+  it('stays off when the last REST check has strikes', async () => {
+    fetchMock.mockResolvedValueOnce(envelope([REST_STRIKE]))
+    const { unavailable, enabled } = useLightning()
+    enabled.value = true
+    flushWatchers()
+    await flushPromises()
+    expect(unavailable.value).toBe(false)
+  })
+
+  it('turns on after a failed poll that follows good data, even though the old list is held', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { unavailable, enabled, strikes, fetchLightning } = useLightning()
+    enabled.value = true
+    fetchMock.mockResolvedValueOnce(envelope([REST_STRIKE]))
+    await fetchLightning()
+    expect(unavailable.value).toBe(false)
+    // The old REST strike is still drawn, but the current poll failed.
+    fetchMock.mockRejectedValueOnce(new Error('503 Service Unavailable'))
+    await fetchLightning()
+    expect(strikes.value).toHaveLength(1)
+    expect(unavailable.value).toBe(true)
+    // The next good poll clears it again.
+    fetchMock.mockResolvedValueOnce(envelope([REST_STRIKE]))
+    await fetchLightning()
+    expect(unavailable.value).toBe(false)
+    warn.mockRestore()
+  })
+
+  it('clears as soon as the socket delivers strikes, while REST keeps failing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { unavailable, enabled, fetchLightning } = useLightning()
+    enabled.value = true
+    // Switching on opens the socket and runs the first REST check, which fails.
+    fetchMock.mockRejectedValueOnce(new Error('502 Bad Gateway'))
+    flushWatchers()
+    await flushPromises()
+    expect(unavailable.value).toBe(true)
+    fetchMock.mockRejectedValueOnce(new Error('502 Bad Gateway'))
+    await fetchLightning()
+    expect(unavailable.value).toBe(true)
+    FakeSocket.last!.onopen?.()
+    FakeSocket.last!.push(frame(null))
+    expect(unavailable.value).toBe(false)
+    warn.mockRestore()
+  })
+
+  it('clears when the layer is switched off, and the next switch-on waits for its own first check', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { unavailable, enabled, fetchLightning } = useLightning()
+    enabled.value = true
+    fetchMock.mockRejectedValueOnce(new Error('502 Bad Gateway'))
+    await fetchLightning()
+    expect(unavailable.value).toBe(true)
+
+    enabled.value = false
+    flushWatchers()
+    expect(unavailable.value).toBe(false)
+
+    // Switched on again: the old failure is not carried over while the new
+    // first check is still in flight.
+    let finish: (value: unknown) => void = () => {}
+    fetchMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    enabled.value = true
+    flushWatchers()
+    expect(unavailable.value).toBe(false)
+    finish(envelope([REST_STRIKE]))
+    await flushPromises()
+    expect(unavailable.value).toBe(false)
+    warn.mockRestore()
+  })
+})
