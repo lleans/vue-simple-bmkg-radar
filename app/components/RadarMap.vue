@@ -16,6 +16,7 @@ import { useStationCatalog, catalogIndex } from '~/composables/useStationCatalog
 import { strikeColor, strikeDisplay } from '~/lib/lightningLive'
 import { inPaddedBounds, nearestWithin, viewPadFraction, type GeoBounds } from '~/lib/mapBounds'
 import { createRepaintTicker, strikeOpacity } from '~/lib/lightningAge'
+import { LIGHTNING_UNAVAILABLE_NOTE, LIGHTNING_UNAVAILABLE_TITLE } from '~/lib/lightningAvailability'
 import {
   SENSOR_HIT_PX,
   nearestSensor,
@@ -107,6 +108,7 @@ const {
   sensorsLayerOn: lightningSensorsLayerOn,
   enabled: lightningEnabled,
   lastRestAt: lightningLastRestAt,
+  unavailable: lightningUnavailable,
   fetchLightning,
   startAutoRefresh: startLightningRefresh,
   stopAutoRefresh: stopLightningRefresh,
@@ -2643,17 +2645,34 @@ const tzAbbrev = computed(() => {
       </div>
     </Transition>
 
-    <Transition name="pill">
-      <div
-        v-if="zoomNotice && !zoomNoticeClosed && !vcutMode && !pointMode && !stationsLoading && !stationsError"
-        class="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center sm:inset-x-4 sm:top-4"
-      >
-        <div role="status" class="flex max-w-xl items-start gap-2 rounded-2xl border border-border/60 bg-card/90 px-3 py-2 text-xs shadow-lg backdrop-blur-md">
-          <span>{{ zoomNotice }}</span>
-          <button type="button" aria-label="Close this note" class="pointer-events-auto shrink-0 rounded-full px-1.5 text-muted-foreground hover:bg-foreground/10" @click="zoomNoticeClosed = true">×</button>
+    <!-- Top notices, stacked in one column so they cannot overlap. The column
+         ignores the pointer; only the close button takes clicks. -->
+    <div class="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-col items-center gap-2 sm:inset-x-4 sm:top-4">
+      <Transition name="pill">
+        <div
+          v-if="zoomNotice && !zoomNoticeClosed && !vcutMode && !pointMode && !stationsLoading && !stationsError"
+          class="flex justify-center"
+        >
+          <div role="status" class="flex max-w-xl items-start gap-2 rounded-2xl border border-border/60 bg-card/90 px-3 py-2 text-xs shadow-lg backdrop-blur-md">
+            <span>{{ zoomNotice }}</span>
+            <button type="button" aria-label="Close this note" class="pointer-events-auto shrink-0 rounded-full px-1.5 text-muted-foreground hover:bg-foreground/10" @click="zoomNoticeClosed = true">×</button>
+          </div>
         </div>
-      </div>
-    </Transition>
+      </Transition>
+      <!-- The lightning feed is down: the layer is on but BMKG sends nothing.
+           Plain text, so it reads on touch screens without a hover. -->
+      <Transition name="pill">
+        <div
+          v-if="lightningUnavailable && !vcutMode && !pointMode && !stationsLoading && !stationsError"
+          class="flex justify-center"
+        >
+          <div role="status" class="flex max-w-xl flex-col gap-0.5 rounded-2xl border border-border/60 bg-card/90 px-3 py-2 text-xs shadow-lg backdrop-blur-md">
+            <p class="font-medium">{{ LIGHTNING_UNAVAILABLE_TITLE }}</p>
+            <p class="text-[11px] text-muted-foreground">{{ LIGHTNING_UNAVAILABLE_NOTE }}</p>
+          </div>
+        </div>
+      </Transition>
+    </div>
 
     <!-- Product + station pickers. They live inside the card (bottom-left,
          above the scrubber), so they scroll away with the map instead of
@@ -2742,7 +2761,8 @@ const tzAbbrev = computed(() => {
         </HoverCardTrigger>
         <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
           <p class="text-xs font-medium">Lightning — live strikes</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Dots are strikes from the last 3 minutes. Hover one for its time, kA and polarity.</p>
+          <p v-if="lightningUnavailable" class="mt-1 text-[11px] leading-relaxed text-muted-foreground">{{ LIGHTNING_UNAVAILABLE_TITLE }}. {{ LIGHTNING_UNAVAILABLE_NOTE }}</p>
+          <p v-else class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Dots are strikes from the last 3 minutes. Hover one for its time, kA and polarity.</p>
           <p class="mt-2 text-xs font-medium">Sensors</p>
           <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Rings are BMKG sensors: blue when online, dark blue when offline. Hover one for its status.</p>
         </HoverCardContent>
