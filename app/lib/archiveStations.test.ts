@@ -43,14 +43,14 @@ describe('archiveStationIds', () => {
 describe('archiveZoomNotice', () => {
   const view = { zoom: 5, minZoom: 7, selected: null, shown: 6 }
 
-  it('says why no new stations load when zoomed out', () => {
+  it('says how many stations are shown when zoomed out', () => {
     expect(archiveZoomNotice(view)).toBe(
-      'Zoomed out, the archive keeps the same 6 stations. Zoom in to load the ones you are looking at: each station is a separate request, and the server allows only 30 a minute.',
+      'Showing 6 stations. Zoom in for others.',
     )
   })
 
   it('counts a single station', () => {
-    expect(archiveZoomNotice({ ...view, shown: 1 })).toContain('the same 1 station.')
+    expect(archiveZoomNotice({ ...view, shown: 1 })).toContain('Showing 1 station.')
   })
 
   it('stays quiet when zoomed in, when one station is picked, or with nothing shown', () => {

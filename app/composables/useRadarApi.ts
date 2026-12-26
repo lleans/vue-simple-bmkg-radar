@@ -149,6 +149,7 @@ export const useRadarApi = () => {
       else stationsError.value = res.message ?? res.error ?? 'unknown error'
     } catch (e) {
       stationsError.value = e instanceof Error ? e.message : 'network error'
+      console.warn('[radar] station list failed', e)
     } finally {
       stationsLoading.value = false
     }

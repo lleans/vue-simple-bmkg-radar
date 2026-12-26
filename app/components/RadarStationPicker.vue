@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Check, ChevronUp, ExternalLink, MapPin } from '@lucide/vue'
+import { Check, ChevronUp, MapPin } from '@lucide/vue'
 import {
   ComboboxAnchor,
   ComboboxContent,
@@ -16,7 +16,8 @@ import {
   ComboboxViewport,
 } from 'reka-ui'
 import type { RadarStation } from '~/composables/useRadarApi'
-import { googleMapsUrl, groupStationsByRange, type GeoPoint } from '~/lib/geo'
+import { groupStationsByRange, type GeoPoint } from '~/lib/geo'
+import { menuItemClass, menuLabelClass, popoverClass } from '~/lib/popoverStyles'
 
 const props = withDefaults(defineProps<{
   stations: RadarStation[]
@@ -51,11 +52,6 @@ function onUpdate(v: unknown) {
 function selectAll(e: FocusEvent) {
   (e.target as HTMLInputElement).select()
 }
-
-const itemClass =
-  'group/item relative flex cursor-default select-none items-center gap-2 rounded-lg py-1.5 pl-7 pr-2 text-xs outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground'
-const labelClass =
-  'px-2 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground'
 </script>
 
 <template>
@@ -68,7 +64,7 @@ const labelClass =
     <ComboboxAnchor
       class="flex h-8 w-44 items-center gap-2 rounded-full border border-border/60 bg-card/95 pl-3 pr-2 text-xs shadow-lg transition-colors focus-within:bg-card hover:bg-card sm:w-56 sm:bg-card/80 sm:backdrop-blur-xl"
     >
-      <MapPin class="size-3.5 shrink-0 text-foreground/60" />
+      <MapPin class="size-3.5 shrink-0 text-muted-foreground" />
       <ComboboxInput
         :display-value="labelOf"
         placeholder="Search station…"
@@ -76,10 +72,10 @@ const labelClass =
         name="radar-station"
         autocomplete="off"
         aria-label="Radar station"
-        class="min-w-0 flex-1 truncate bg-transparent font-medium outline-none placeholder:text-foreground/50"
+        class="min-w-0 flex-1 truncate bg-transparent font-medium outline-none placeholder:text-muted-foreground"
         @focus="selectAll"
       />
-      <ComboboxTrigger aria-label="Show stations" class="shrink-0 rounded-full p-0.5 text-foreground/60 hover:text-foreground">
+      <ComboboxTrigger aria-label="Show stations" class="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground">
         <ChevronUp class="size-3" />
       </ComboboxTrigger>
     </ComboboxAnchor>
@@ -90,13 +86,13 @@ const labelClass =
         side="top"
         align="start"
         :side-offset="8"
-        class="z-50 w-(--reka-combobox-trigger-width) min-w-64 overflow-hidden rounded-2xl border border-border/60 bg-popover/95 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=top]:slide-in-from-bottom-2 sm:min-w-72"
+        :class="['z-50 w-(--reka-combobox-trigger-width) min-w-64 overflow-hidden sm:min-w-72', popoverClass]"
       >
         <ComboboxViewport class="max-h-[min(18rem,var(--reka-combobox-content-available-height))] overflow-y-auto p-1.5">
           <ComboboxEmpty class="px-2.5 py-4 text-center text-xs text-muted-foreground">
-            No station matches
+            No matching station
           </ComboboxEmpty>
-          <ComboboxItem :value="ALL" text-value="All stations" :class="itemClass">
+          <ComboboxItem :value="ALL" text-value="All stations" :class="[menuItemClass, 'pl-7']">
             <ComboboxItemIndicator class="absolute left-2">
               <Check class="size-3.5" />
             </ComboboxItemIndicator>
@@ -104,99 +100,16 @@ const labelClass =
           </ComboboxItem>
           <template v-if="anchor">
             <ComboboxGroup v-if="grouped.inRange.length">
-              <ComboboxLabel :class="labelClass">In range</ComboboxLabel>
-              <ComboboxItem
-                v-for="s in grouped.inRange"
-                :key="s.id"
-                :value="s.id"
-                :text-value="`${s.id} ${s.name}`"
-                :class="itemClass"
-              >
-                <ComboboxItemIndicator class="absolute left-2">
-                  <Check class="size-3.5" />
-                </ComboboxItemIndicator>
-                <span class="w-10 shrink-0 font-mono font-medium">{{ s.id }}</span>
-                <span class="min-w-0 truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
-                <span class="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
-                  <span class="text-[11px] tabular-nums text-muted-foreground">{{ Math.round(s.distKm) }} km</span>
-                  <a
-                    v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)"
-                    :href="googleMapsUrl(s)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    tabindex="-1"
-                    title="Open station location in Google Maps"
-                    :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
-                    class="inline-flex shrink-0 items-center rounded-md p-1 text-muted-foreground/70 transition-[opacity,color,background-color] hover:bg-foreground/10 hover:text-foreground [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/item:opacity-100 [@media(hover:hover)]:group-data-[highlighted]/item:opacity-100"
-                    @pointerdown.stop
-                    @click.stop
-                  >
-                    <ExternalLink class="size-3" />
-                  </a>
-                </span>
-              </ComboboxItem>
+              <ComboboxLabel :class="menuLabelClass">In range</ComboboxLabel>
+              <RadarStationOption v-for="s in grouped.inRange" :key="s.id" :station="s" :dist-km="s.distKm" />
             </ComboboxGroup>
             <ComboboxGroup v-if="grouped.other.length">
-              <ComboboxLabel :class="labelClass">Other stations</ComboboxLabel>
-              <ComboboxItem
-                v-for="s in grouped.other"
-                :key="s.id"
-                :value="s.id"
-                :text-value="`${s.id} ${s.name}`"
-                :class="itemClass"
-              >
-                <ComboboxItemIndicator class="absolute left-2">
-                  <Check class="size-3.5" />
-                </ComboboxItemIndicator>
-                <span class="w-10 shrink-0 font-mono font-medium">{{ s.id }}</span>
-                <span class="min-w-0 truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
-                <span v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)" class="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
-                  <a
-                    :href="googleMapsUrl(s)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    tabindex="-1"
-                    title="Open station location in Google Maps"
-                    :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
-                    class="inline-flex shrink-0 items-center rounded-md p-1 text-muted-foreground/70 transition-[opacity,color,background-color] hover:bg-foreground/10 hover:text-foreground [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/item:opacity-100 [@media(hover:hover)]:group-data-[highlighted]/item:opacity-100"
-                    @pointerdown.stop
-                    @click.stop
-                  >
-                    <ExternalLink class="size-3" />
-                  </a>
-                </span>
-              </ComboboxItem>
+              <ComboboxLabel :class="menuLabelClass">Other stations</ComboboxLabel>
+              <RadarStationOption v-for="s in grouped.other" :key="s.id" :station="s" />
             </ComboboxGroup>
           </template>
           <template v-else>
-            <ComboboxItem
-              v-for="s in stations"
-              :key="s.id"
-              :value="s.id"
-              :text-value="`${s.id} ${s.name}`"
-              :class="itemClass"
-            >
-              <ComboboxItemIndicator class="absolute left-2">
-                <Check class="size-3.5" />
-              </ComboboxItemIndicator>
-              <span class="w-10 shrink-0 font-mono font-medium">{{ s.id }}</span>
-              <span class="min-w-0 truncate text-[11px] text-muted-foreground">{{ s.name }}</span>
-              <span v-if="Number.isFinite(s.lat) && Number.isFinite(s.lon)" class="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
-                <a
-                  :href="googleMapsUrl(s)"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  tabindex="-1"
-                  title="Open station location in Google Maps"
-                  :aria-label="`Open ${s.id} ${s.name} in Google Maps`"
-                  class="inline-flex shrink-0 items-center rounded-md p-1 text-muted-foreground/70 transition-[opacity,color,background-color] hover:bg-foreground/10 hover:text-foreground [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/item:opacity-100 [@media(hover:hover)]:group-data-[highlighted]/item:opacity-100"
-                  @pointerdown.stop
-                  @click.stop
-                >
-                  <ExternalLink class="size-3" />
-                </a>
-              </span>
-            </ComboboxItem>
+            <RadarStationOption v-for="s in stations" :key="s.id" :station="s" />
           </template>
         </ComboboxViewport>
       </ComboboxContent>

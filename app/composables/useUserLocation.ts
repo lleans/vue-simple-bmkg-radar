@@ -18,31 +18,23 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000
 // Consent flag: we only look up the visitor's IP after they accept.
 const CONSENT_KEY = 'radar:geolocation-consent:v1'
 
-/** True if the user has already accepted (or rejected) geolocation lookup. */
-export function hasGeolocationConsent(): boolean {
+/** The visitor's saved answer to the location question, or null when not asked yet. */
+export function locationConsent(): boolean | null {
   try {
-    return localStorage.getItem(CONSENT_KEY) === 'true'
+    const saved = localStorage.getItem(CONSENT_KEY)
+    return saved === null ? null : saved === 'true'
   } catch {
-    return false
+    return null
   }
 }
 
-/** Ask the user whether geolocation lookup is OK. Returns true if accepted. */
-export function promptGeolocationConsent(): boolean {
-  // Already decided?
-  if (hasGeolocationConsent()) return true
-  // Browser confirms consent (geolocation API is a well-understood pattern).
-  const ok = window.confirm(
-    'Allow this app to look up your approximate location so the map shows your region? '
-    + 'Your IP address will be sent to a third-party geolocation service. '
-    + 'You can change this later in browser settings.',
-  )
+/** Saves the answer, so the question is asked once per browser. */
+export function saveLocationConsent(allow: boolean) {
   try {
-    localStorage.setItem(CONSENT_KEY, String(ok))
+    localStorage.setItem(CONSENT_KEY, String(allow))
   } catch {
-    // storage unavailable — consent is session-scoped
+    // storage unavailable: asked again on the next visit
   }
-  return ok
 }
 
 // Rough box around the radar network (Indonesia plus a margin). Outside it a

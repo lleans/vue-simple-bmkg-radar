@@ -73,8 +73,8 @@ export const useRadarArchive = () => {
     const total = stationIds.value.length
     if (!failedCount.value) return null
     return failedCount.value === total
-      ? 'Couldn’t load the archive.'
-      : `Couldn’t load ${failedCount.value} of ${total} stations.`
+      ? 'Archive not loaded'
+      : `${failedCount.value} of ${total} stations not loaded`
   })
   // True once every station answered and none had a frame.
   const empty = computed(() =>

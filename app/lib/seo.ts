@@ -69,7 +69,7 @@ export function buildJsonLd(): { '@context': string, '@graph': JsonLdNode[] } {
         '@type': 'Dataset',
         '@id': `${SITE_URL}/#dataset`,
         name: 'BMKG SI-DARMA weather radar frames for Indonesia',
-        description: 'Weather radar reflectivity, rainfall and forecast frames from the radar stations of BMKG, published through its SI-DARMA radar integration system. The frames are BMKG’s; this site only displays them.',
+        description: 'Weather radar reflectivity, rainfall and forecast frames from the radar stations of BMKG, published through its SI-DARMA radar integration system.',
         url: BMKG_RADAR_URL,
         creator: bmkg,
         keywords: ['weather radar', 'Indonesia', 'BMKG', 'SI-DARMA', 'reflectivity', 'dBZ', 'rainfall', 'nowcast'],

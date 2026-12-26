@@ -42,7 +42,7 @@ export interface LightningSensor {
   /** StrikesCorrelatedPct, kept raw: the display rounds it to one decimal. */
   strikesCorrelatedPct: number
   satellitesTracked: number
-  /** CaptureLastReceived ("Last Strikes" in the card), exactly as received, WIB. */
+  /** CaptureLastReceived ("Last strikes" in the card), exactly as received, WIB. */
   captureLastReceived: string
   /** LastConnected, exactly as received, WIB. */
   lastConnected: string
@@ -248,7 +248,7 @@ export interface SensorDisplay {
 }
 
 /**
- * A "Last Strikes" / "Last Connected" value: the timestamp as received, with
+ * A "Last strikes" / "Last connected" value: the timestamp as received, with
  * WIB appended. BMKG already sends WIB wall-clock strings, so they are NOT
  * converted or re-parsed — a Date round-trip would shift them by the local
  * offset. A missing value stays missing rather than printing a fake epoch.
@@ -275,12 +275,12 @@ function integer(n: number): string {
  *
  *   [id] CODE
  *   Status                Online | Offline
- *   Strikes/Min           143
- *   Strikes % Good        100.0
- *   Strikes % Correlated  67.9
+ *   Strikes/min           143
+ *   Strikes % good        100.0
+ *   Strikes % correlated  67.9
  *   Satellites            12 tracked
- *   Last Strikes          28-Nov-2026 20:17:38 WIB
- *   Last Connected        28-Nov-2026 09:16:52 WIB
+ *   Last strikes          28-Nov-2026 20:17:38 WIB
+ *   Last connected        28-Nov-2026 09:16:52 WIB
  *
  * Formatted here rather than in the template so the row order, the labels and
  * the rounding are unit-tested.
@@ -291,12 +291,12 @@ export function sensorDisplay(s: LightningSensor): SensorDisplay {
     online: s.online,
     rows: [
       { label: 'Status', value: s.online ? 'Online' : 'Offline' },
-      { label: 'Strikes/Min', value: integer(s.strikesPerMinute) },
-      { label: 'Strikes % Good', value: oneDecimal(s.strikesGoodPct) },
-      { label: 'Strikes % Correlated', value: oneDecimal(s.strikesCorrelatedPct) },
+      { label: 'Strikes/min', value: integer(s.strikesPerMinute) },
+      { label: 'Strikes % good', value: oneDecimal(s.strikesGoodPct) },
+      { label: 'Strikes % correlated', value: oneDecimal(s.strikesCorrelatedPct) },
       { label: 'Satellites', value: `${integer(s.satellitesTracked)} tracked` },
-      { label: 'Last Strikes', value: wibText(s.captureLastReceived) },
-      { label: 'Last Connected', value: wibText(s.lastConnected) },
+      { label: 'Last strikes', value: wibText(s.captureLastReceived) },
+      { label: 'Last connected', value: wibText(s.lastConnected) },
     ],
   }
 }
