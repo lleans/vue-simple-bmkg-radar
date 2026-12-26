@@ -2559,7 +2559,7 @@ const tzAbbrev = computed(() => {
     <!-- Everything at the bottom of the map is one column: pickers and legend,
          the bar, then the credit. The bar can wrap to any height without covering them. It
          lives inside the card, so it scrolls away with the map. -->
-    <div class="pointer-events-none absolute inset-x-3 bottom-4 z-10 flex flex-col gap-2 sm:inset-x-4 sm:gap-3">
+    <div class="pointer-events-none absolute inset-x-3 bottom-[3.25rem] z-10 flex flex-col gap-2 sm:inset-x-4 sm:bottom-4 sm:gap-3">
       <div class="flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
         <div class="pointer-events-auto flex items-center gap-2 self-start sm:self-end">
           <RadarProductPicker :model-value="product" @update:model-value="setProduct" />
@@ -2602,7 +2602,12 @@ const tzAbbrev = computed(() => {
         </div>
       </div>
 
-      <div class="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 rounded-2xl border border-border/60 bg-card/95 px-3 pt-2.5 pb-3.5 shadow-xl sm:gap-3 sm:bg-card/80 sm:px-4 sm:py-2.5 sm:shadow-2xl sm:backdrop-blur-xl">
+      <!-- The credit sits in its own row above the bar. -->
+      <div class="flex justify-end">
+        <MapCredit />
+      </div>
+
+      <div class="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 rounded-2xl border border-border/60 bg-card/95 px-3 pt-2.5 pb-3.5 shadow-xl sm:gap-3 sm:bg-card/80 sm:px-4 sm:py-2.5 sm:pe-16 sm:shadow-2xl sm:backdrop-blur-xl">
         <MapToolButton label="VCUT, vertical cross-section" text="VCUT" :pressed="vcutMode" @click="vcutMode ? cancelVcut() : startVcut()">
           <template #icon><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 13L14 3M3 3h.01M13 13h.01" stroke-linecap="round" /></svg></template>
           <HoverCardText title="Vertical cross-section">Slice between two points on the map: dBZ by height.</HoverCardText>
@@ -2660,11 +2665,6 @@ const tzAbbrev = computed(() => {
         <Button type="button" variant="quiet" size="pill" class="tabular-nums" :aria-label="`Animation speed, ${speedLabel}`" @click="cycleSpeed">{{ speedLabel }}</Button>
       </div>
 
-      <!-- Level with the theme button (layouts/default.vue), which floats over
-           the right end of this row. -->
-      <div class="flex min-h-9 items-center justify-end pe-12">
-        <MapCredit />
-      </div>
     </div>
 
     <!-- Vertical cut: ONE modal for the whole flow (loading / error / result).
