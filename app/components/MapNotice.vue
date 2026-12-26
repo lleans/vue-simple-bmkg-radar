@@ -1,5 +1,6 @@
 <script setup lang="ts">
-// A short message over the top of the map, with at most one action.
+// A short message over the map. RadarMap places it: information at the top, a
+// notice with a button in the bottom column.
 withDefaults(defineProps<{ tone?: 'default' | 'error' }>(), { tone: 'default' })
 </script>
 

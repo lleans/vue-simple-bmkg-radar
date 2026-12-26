@@ -1754,8 +1754,9 @@ watch([mode, () => archive.window.value], () => {
   vcutRerun.cancel()
 })
 
-// Zoomed out the archive stops following the view, so say so. Closing the note
-// lasts until the next time the map is zoomed out.
+// Zoomed out the archive stops following the view, so say so. The note goes
+// away by itself and returns the next time the map is zoomed out.
+const ZOOM_NOTICE_MS = 6000
 const mapZoom = ref(DEFAULT_VIEW.zoom)
 const zoomNotice = computed(() => mode.value !== 'archive'
   ? null
@@ -1765,7 +1766,14 @@ const zoomNotice = computed(() => mode.value !== 'archive'
       selected: selectedStationId.value,
       shown: archive.stationIds.value.length,
     }))
-const zoomNoticeClosed = ref(false)
+const zoomNoticeExpired = ref(false)
+const zoomNoticeVisible = computed(() => zoomNotice.value !== null && !zoomNoticeExpired.value
+  && !vcutMode.value && !pointMode.value && !stationsLoading.value && !stationsError.value)
+watch(zoomNoticeVisible, (visible, _was, onCleanup) => {
+  if (!visible) return
+  const timer = setTimeout(() => { zoomNoticeExpired.value = true }, ZOOM_NOTICE_MS)
+  onCleanup(() => clearTimeout(timer))
+})
 // The location question is open. The IP address is only sent after a yes.
 const askLocation = ref(false)
 async function answerLocation(allow: boolean) {
@@ -1778,7 +1786,7 @@ async function answerLocation(allow: boolean) {
   if (loc && inCoverage(loc) && !userMoved) map?.jumpTo({ center: [loc.lon, loc.lat], zoom: LOCAL_ZOOM })
 }
 watch(() => zoomNotice.value === null, (gone) => {
-  if (gone) zoomNoticeClosed.value = false
+  if (gone) zoomNoticeExpired.value = false
 })
 
 // The archive follows the view: zoomed in it shows the stations nearest the
@@ -2529,8 +2537,8 @@ const tzAbbrev = computed(() => {
       </div>
     </MapTooltip>
 
-    <!-- Top notices, stacked in one column so they cannot overlap. The column
-         ignores the pointer; only the buttons take clicks. -->
+    <!-- Top: information only, stacked in one column so it cannot overlap. A
+         notice with a button goes in the bottom column. -->
     <div class="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-col items-center gap-2 sm:inset-x-4 sm:top-4">
       <Transition name="pill">
         <MapNotice v-if="stationsLoading">Loading stations…</MapNotice>
@@ -2539,25 +2547,7 @@ const tzAbbrev = computed(() => {
         <MapNotice v-if="stationsError" tone="error">Station list unavailable</MapNotice>
       </Transition>
       <Transition name="pill">
-        <MapNotice v-if="vcutMode">
-          {{ vcutStart ? 'Tap the second point' : 'Tap the first point' }}
-          <Button variant="ghost" size="pill-sm" @click="cancelVcut">Cancel</Button>
-        </MapNotice>
-      </Transition>
-      <Transition name="pill">
-        <MapNotice v-if="pointMode">
-          Tap a point on the map
-          <Button variant="ghost" size="pill-sm" @click="cancelPointMode">Cancel</Button>
-        </MapNotice>
-      </Transition>
-      <Transition name="pill">
-        <LocationConsent v-if="askLocation && mapReady && !vcutMode && !pointMode" @answer="answerLocation" />
-      </Transition>
-      <Transition name="pill">
-        <MapNotice v-if="zoomNotice && !zoomNoticeClosed && !vcutMode && !pointMode && !stationsLoading && !stationsError">
-          {{ zoomNotice }}
-          <Button variant="ghost" size="pill-sm" aria-label="Close" @click="zoomNoticeClosed = true">×</Button>
-        </MapNotice>
+        <MapNotice v-if="zoomNoticeVisible">{{ zoomNotice }}</MapNotice>
       </Transition>
       <!-- The layer is on but BMKG sends nothing: an empty map must not read
            as "no lightning". -->
@@ -2572,10 +2562,29 @@ const tzAbbrev = computed(() => {
          then the bar. The bar can wrap to any height without covering them. It
          lives inside the card, so it scrolls away with the map. -->
     <div class="pointer-events-none absolute inset-x-3 bottom-[3.25rem] z-10 flex flex-col gap-2 sm:inset-x-4 sm:bottom-4 sm:gap-3">
-      <div class="flex flex-col-reverse gap-2 sm:flex-row sm:items-end sm:justify-between">
+      <div class="flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
         <div class="pointer-events-auto flex items-center gap-2 self-start sm:self-end">
           <RadarProductPicker :model-value="product" @update:model-value="setProduct" />
           <RadarStationPicker :stations="stations" :anchor="activeAnchor" :model-value="selectedStationId" @update:model-value="pickStation" />
+        </div>
+        <!-- Notices with a button, within reach of the thumb: a row of their
+             own above the pickers. -->
+        <div class="flex flex-col items-center gap-2 empty:hidden sm:order-first sm:basis-full">
+          <Transition name="pill">
+            <MapNotice v-if="vcutMode">
+              {{ vcutStart ? 'Tap the second point' : 'Tap the first point' }}
+              <Button variant="ghost" size="pill" @click="cancelVcut">Cancel</Button>
+            </MapNotice>
+          </Transition>
+          <Transition name="pill">
+            <MapNotice v-if="pointMode">
+              Tap a point on the map
+              <Button variant="ghost" size="pill" @click="cancelPointMode">Cancel</Button>
+            </MapNotice>
+          </Transition>
+          <Transition name="pill">
+            <LocationConsent v-if="askLocation && mapReady && !vcutMode && !pointMode" @answer="answerLocation" />
+          </Transition>
         </div>
         <div class="flex items-end gap-2 self-end">
           <RadarStatusIndicator
