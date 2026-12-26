@@ -140,7 +140,7 @@ const PRODUCTS = [
     unit: 'mm',
     scale: 'rain',
     summary:
-      'Quantitative Precipitation Forecast: the rainfall accumulation (mm) predicted by STEPS. This is a prediction, not an observation.',
+      'Quantitative Precipitation Forecast: the rainfall accumulation (mm) predicted by STEPS. A prediction, not an observation.',
     forecast: true,
   },
 ] as const satisfies readonly RadarProductInfo[]
@@ -187,11 +187,11 @@ export const RADAR_STATUS_COLORS = {
 } as const
 
 export const RADAR_INTENSITY_BANDS = [
-  { label: 'Very light', dbz: '0–20 dBZ', mmh: '< 1 mm/h', note: 'Drizzle. Roads stay wet for a moment.' },
-  { label: 'Light', dbz: '20–35 dBZ', mmh: '1–5 mm/h', note: 'Steady rain. No disruption expected.' },
-  { label: 'Moderate', dbz: '35–45 dBZ', mmh: '5–10 mm/h', note: 'Heavy enough to reduce visibility.' },
-  { label: 'Heavy', dbz: '45–55 dBZ', mmh: '10–20 mm/h', note: 'Rain, possibly thunderstorms. Watch for local flooding.' },
-  { label: 'Very heavy', dbz: '> 55 dBZ', mmh: '> 20 mm/h', note: 'Torrential rain. Expect flash floods and travel disruption.' },
+  { label: 'Very light', dbz: '0–20 dBZ', mmh: '< 1 mm/h', note: 'Drizzle.' },
+  { label: 'Light', dbz: '20–35 dBZ', mmh: '1–5 mm/h', note: 'Steady rain.' },
+  { label: 'Moderate', dbz: '35–45 dBZ', mmh: '5–10 mm/h', note: 'Reduced visibility.' },
+  { label: 'Heavy', dbz: '45–55 dBZ', mmh: '10–20 mm/h', note: 'Thunderstorms and local flooding possible.' },
+  { label: 'Very heavy', dbz: '> 55 dBZ', mmh: '> 20 mm/h', note: 'Torrential rain. Flash floods and travel disruption likely.' },
 ] as const
 
 export interface RadarScaleBand {
@@ -221,6 +221,15 @@ export function bandsFor(scale: RadarScaleId): RadarScaleBand[] {
     note: band.note,
     colors: colors.slice(Math.floor(i * size), Math.floor((i + 1) * size)),
   })).filter(b => b.colors.length > 0)
+}
+
+/**
+ * The intensity bands of a product, or none for rain totals (PAC, QPF). Those
+ * are in mm, and BMKG's classes are rates (dBZ, mm/h): no mm limits are
+ * documented, so none are shown.
+ */
+export function bandsForProduct(product: Pick<RadarProductInfo, 'unit' | 'scale'>): RadarScaleBand[] {
+  return product.unit === 'mm' ? [] : bandsFor(product.scale)
 }
 
 export const RADAR_SCALES: Record<RadarScaleId, { low: string, high: string, colors: readonly string[] }> = {

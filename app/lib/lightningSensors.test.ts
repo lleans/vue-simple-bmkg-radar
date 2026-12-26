@@ -256,12 +256,12 @@ describe('sensorDisplay — hover card rows', () => {
     expect(d.online).toBe(true)
     expect(d.rows).toEqual([
       { label: 'Status', value: 'Online' },
-      { label: 'Strikes/Min', value: '143' },
-      { label: 'Strikes % Good', value: '100.0' },
-      { label: 'Strikes % Correlated', value: '67.9' },
+      { label: 'Strikes/min', value: '143' },
+      { label: 'Strikes % good', value: '100.0' },
+      { label: 'Strikes % correlated', value: '67.9' },
       { label: 'Satellites', value: '12 tracked' },
-      { label: 'Last Strikes', value: '28-Nov-2026 20:17:38 WIB' },
-      { label: 'Last Connected', value: '28-Nov-2026 09:16:52 WIB' },
+      { label: 'Last strikes', value: '28-Nov-2026 20:17:38 WIB' },
+      { label: 'Last connected', value: '28-Nov-2026 09:16:52 WIB' },
     ])
   })
 

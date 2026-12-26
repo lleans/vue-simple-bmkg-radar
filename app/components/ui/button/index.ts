@@ -15,6 +15,8 @@ export const buttonVariants = cva(
           "border border-input bg-background shadow-sm hover:bg-accent hover:text-accent-foreground",
         secondary:
           "bg-secondary text-secondary-foreground shadow-sm hover:bg-secondary/80",
+        // Quiet outline for controls that sit on a card or on the map bar.
+        quiet: "border border-border/60 text-foreground hover:bg-foreground/10",
         ghost: "hover:bg-accent hover:text-accent-foreground",
         link: "text-primary underline-offset-4 hover:underline",
       },
@@ -23,7 +25,11 @@ export const buttonVariants = cva(
         "xs": "h-7 rounded px-2",
         "sm": "h-8 rounded-md px-3 text-xs",
         "lg": "h-10 rounded-md px-8",
+        "pill": "h-7 shrink-0 gap-1.5 rounded-full px-2 text-xs sm:h-8 sm:px-2.5 [&_svg]:size-3.5",
+        "pill-sm": "h-6 shrink-0 gap-1 rounded-full px-2 text-xs [&_svg]:size-3",
         "icon": "h-9 w-9",
+        "icon-pill": "size-7 shrink-0 rounded-full sm:size-8 [&_svg]:size-3.5",
+        "icon-pill-sm": "size-6 shrink-0 rounded-full [&_svg]:size-3",
         "icon-sm": "size-8",
         "icon-lg": "size-10",
       },

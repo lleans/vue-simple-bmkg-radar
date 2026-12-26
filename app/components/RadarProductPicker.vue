@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ChevronUp, Layers } from '@lucide/vue'
+import { Badge } from '@/components/ui/badge'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -53,10 +54,10 @@ function onSelect(code: unknown) {
         aria-label="Radar product"
         class="flex h-8 items-center gap-2 rounded-full border border-border/60 bg-card/95 px-3 text-xs font-medium shadow-lg transition-colors hover:bg-card sm:bg-card/80 sm:backdrop-blur-xl"
       >
-        <Layers class="size-3.5 shrink-0 text-foreground/60" />
+        <Layers class="size-3.5 shrink-0 text-muted-foreground" />
         <span class="font-mono">{{ current.code }}</span>
         <ChevronUp
-          class="size-3 shrink-0 text-foreground/60 transition-transform duration-200 ease-(--ease-entrance)"
+          class="size-3 shrink-0 text-muted-foreground transition-transform duration-200 ease-(--ease-entrance)"
           :class="open ? '' : 'rotate-180'"
         />
       </button>
@@ -66,26 +67,22 @@ function onSelect(code: unknown) {
       side="top"
       align="start"
       :side-offset="8"
-      class="flex max-h-[min(32rem,var(--reka-dropdown-menu-content-available-height))] w-[min(22rem,calc(100vw-1.5rem))] flex-col rounded-2xl border-border/60 bg-popover/95 p-0 shadow-2xl backdrop-blur-xl sm:w-[34rem] sm:flex-row"
+      class="flex max-h-[min(32rem,var(--reka-dropdown-menu-content-available-height))] w-[min(22rem,calc(100vw-1.5rem))] flex-col p-0 sm:w-[34rem] sm:flex-row"
     >
       <div class="min-h-0 flex-1 overflow-y-auto p-1.5">
         <DropdownMenuRadioGroup :model-value="modelValue" @update:model-value="onSelect">
-          <template v-for="(g, gi) in groups" :key="g.id">
-            <DropdownMenuLabel
-              class="px-2 pb-1 pt-2 text-[10px] font-medium uppercase tracking-wider text-muted-foreground"
-              :class="gi === 0 ? 'pt-1' : ''"
-            >
+          <template v-for="g in groups" :key="g.id">
+            <DropdownMenuLabel>
               {{ g.label }}
             </DropdownMenuLabel>
             <DropdownMenuRadioItem
               v-for="p in g.items"
               :key="p.code"
               :value="p.code"
-              class="rounded-lg py-1 pl-7 pr-2 text-xs"
               @focus="highlighted = p.code"
             >
               <span class="w-[6.5rem] shrink-0 font-mono font-medium">{{ p.code }}</span>
-              <span class="truncate text-[11px] text-muted-foreground">{{ p.name }}</span>
+              <span class="truncate text-muted-foreground">{{ p.name }}</span>
             </DropdownMenuRadioItem>
           </template>
         </DropdownMenuRadioGroup>
@@ -98,9 +95,7 @@ function onSelect(code: unknown) {
       >
         <div class="flex items-start justify-between gap-2">
           <p class="text-sm font-medium leading-snug">{{ shown.name }}</p>
-          <span class="shrink-0 rounded-full border border-border/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-            {{ shown.unit }}
-          </span>
+          <Badge>{{ shown.unit }}</Badge>
         </div>
         <p class="mt-1.5 text-xs leading-relaxed text-muted-foreground">{{ shown.summary }}</p>
 
@@ -109,7 +104,7 @@ function onSelect(code: unknown) {
         <!-- BMKG's classification, for the products measured in dBZ. -->
         <table
           v-if="shown.scale === 'reflectivity'"
-          class="mt-3 w-full text-[10px] leading-4 text-muted-foreground max-sm:hidden"
+          class="mt-3 w-full text-2xs text-muted-foreground max-sm:hidden"
         >
           <thead>
             <tr class="text-left">
@@ -120,7 +115,7 @@ function onSelect(code: unknown) {
           </thead>
           <tbody>
             <tr v-for="c in RADAR_REFLECTIVITY_CLASSES" :key="c.label" class="border-t border-border/40">
-              <td class="py-0.5 text-foreground/80">{{ c.label }}</td>
+              <td class="py-0.5 text-foreground">{{ c.label }}</td>
               <td class="py-0.5 tabular-nums">{{ c.dbz }}</td>
               <td class="py-0.5 text-right tabular-nums">{{ c.mmh }}</td>
             </tr>

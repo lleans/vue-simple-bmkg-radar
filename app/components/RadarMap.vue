@@ -16,7 +16,7 @@ import { useStationCatalog, catalogIndex } from '~/composables/useStationCatalog
 import { strikeColor, strikeDisplay } from '~/lib/lightningLive'
 import { inPaddedBounds, nearestWithin, viewPadFraction, type GeoBounds } from '~/lib/mapBounds'
 import { createRepaintTicker, strikeOpacity } from '~/lib/lightningAge'
-import { LIGHTNING_UNAVAILABLE_NOTE, LIGHTNING_UNAVAILABLE_TITLE } from '~/lib/lightningAvailability'
+import { LIGHTNING_UNAVAILABLE_TITLE } from '~/lib/lightningAvailability'
 import {
   SENSOR_HIT_PX,
   nearestSensor,
@@ -72,12 +72,15 @@ import { archiveFrameAt, archiveResolution, archiveTicks } from '~/lib/archiveWi
 import { RADAR_SCALES, radarProductInfo } from '~/composables/radarProducts'
 import { mosaicIndexEdge, mosaicPaletteFor, productHasAnnotations } from '~/lib/radarMosaic'
 import { useRadarTimeline } from '~/composables/useRadarTimeline'
-import { getCachedLocation, lookupUserLocation, inCoverage } from '~/composables/useUserLocation'
+import { getCachedLocation, inCoverage, locationConsent, lookupUserLocation, saveLocationConsent } from '~/composables/useUserLocation'
 import type { UserLocation } from '~/composables/useUserLocation'
 import RadarStationPicker from '~/components/RadarStationPicker.vue'
 import { geoDistanceKm, STATION_RADIUS_KM } from '~/lib/geo'
 import { createBitmapScaler, useRadarCanvasOverlay, BITMAP_DEFAULT_EDGE, type RadarOverlayStation } from '~/composables/useRadarCanvasOverlay'
-import { HoverCardRoot, HoverCardContent, HoverCardPortal, HoverCardTrigger } from 'reka-ui'
+import { requestErrorText } from '~/lib/requestError'
+import { Badge } from '~/components/ui/badge'
+import { Button } from '~/components/ui/button'
+import { HoverCardText } from '~/components/ui/hover-card'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '~/components/ui/dialog'
 
 const {
@@ -636,7 +639,7 @@ const vcutMode = ref(false)
 const vcutStart = ref<[number, number] | null>(null)
 const vcutEnd = ref<[number, number] | null>(null)
 // Manually chosen anchor radar for the cut line. `null` = auto-pick the
-// nearest station, mirroring the Rain Perception panel's Radar selector.
+// nearest station, mirroring the Rain Point panel's Radar selector.
 const vcutStationId = ref<string | null>(null)
 const vcutLoading = ref(false)
 const vcutError = ref('')
@@ -669,7 +672,6 @@ const vcutIntersectingStations = computed(() => {
 const timeseriesOpen = ref(false)
 const timeseriesLoading = ref(false)
 const timeseriesError = ref('')
-const timeseriesErrorDetail = ref('')
 const timeseriesResult = ref<RadarTimeseries | null>(null)
 const timeseriesCoords = ref<{ lat: number, lon: number } | null>(null)
 
@@ -730,7 +732,6 @@ function togglePointMode() {
 function closeTimeseries() {
   timeseriesOpen.value = false
   timeseriesError.value = ''
-  timeseriesErrorDetail.value = ''
 }
 let map: MaplibreMap | null = null
 
@@ -795,6 +796,9 @@ const intersectingStations = computed(() => {
 const DEFAULT_VIEW = { center: [118, -2.5] as [number, number], zoom: 4 }
 // Zoom for a located visitor: a region with nearby radars, not the country.
 const LOCAL_ZOOM = 7
+// Where the map opens without permission to look the visitor up: Jakarta. A
+// region, because the country view would request every station at once.
+const UNLOCATED_CENTER: [number, number] = [106.8, -6.2]
 
 function pickStation(id: string | null) {
   selectedStationId.value = id
@@ -824,7 +828,7 @@ function formatUtcMinute(date: Date): string {
   return `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}${String(date.getUTCDate()).padStart(2, '0')}${String(date.getUTCHours()).padStart(2, '0')}${String(date.getUTCMinutes()).padStart(2, '0')}`
 }
 
-// "lat, lon" label such as "-7.100°, +112.200°", as the Rain Perception panel writes its point.
+// "lat, lon" label such as "-7.100°, +112.200°", as both map dialogs write a point.
 function formatCoord(lat: number, lon: number): string {
   return `${lat >= 0 ? '+' : ''}${lat.toFixed(3)}°, ${lon >= 0 ? '+' : ''}${lon.toFixed(3)}°`
 }
@@ -881,7 +885,7 @@ function onVcutDialogOpenChange(open: boolean) {
   if (!open) dismissVcut()
 }
 
-// "Try again" re-uses the drawn line, which stays set until the dialog closes.
+// "Retry" re-uses the drawn line, which stays set until the dialog closes.
 function retryVcut() {
   if (vcutStart.value && vcutEnd.value) void requestVcut(vcutStart.value, vcutEnd.value)
 }
@@ -912,7 +916,7 @@ async function requestVcut(start: [number, number], end: [number, number]) {
   const station = vcutStationId.value
     ? stations.value.find(s => s.id === vcutStationId.value) ?? null
     : vcutStationFor(start, end)
-  if (!station) { vcutError.value = 'Radar station list is not ready.'; vcutMode.value = false; return }
+  if (!station) { vcutError.value = 'Station list unavailable'; vcutMode.value = false; return }
   // The cut follows the seekbar: the time of the frame the playhead is on for
   // this radar. Only when no frame is selected does it fall back to the
   // radar's latest scan time (and then to now minus 5 minutes), as before.
@@ -947,87 +951,21 @@ async function requestVcut(start: [number, number], end: [number, number]) {
     const res = await $fetch<RadarEnvelope<RadarVcut>>(`${base}/api/vcut/${station.id}?${params}`, { signal: controller.signal, retry: false })
     // Dismissed or superseded while in flight: drop the result.
     if (vcutDismissed.value || seq !== vcutRequestSeq) return
-    if (!res.ok) throw envelopeError(res, 'Could not generate vertical cut.')
-    if (!res.data?.image_url || /\/nodata\.png(?:$|\?)/i.test(res.data.image_url)) {
-      throw new Error('No vertical-cut data is available for that time. Try a different line or a more recent observation.')
+    if (!res.ok) throw envelopeError(res, 'vertical cut failed')
+    if (!res.data?.image_url || /\/nodata\.png(?:$|\?)/i.test(res.data.image_url_original ?? res.data.image_url)) {
+      vcutError.value = 'No data for this line and time'
+      return
     }
     vcutResult.value = res.data
   } catch (e) {
-    // Surface a short, user-readable message; the raw URL/status stays in
-    // the console for debugging.
+    // The dialog shows a short reason; the raw error stays in the console.
     console.warn('[radar] vcut failed', e)
     if (vcutDismissed.value || seq !== vcutRequestSeq) return
-    vcutError.value = friendlyVcutError(e)
+    vcutError.value = requestErrorText(e)
   } finally {
     clearTimeout(timer)
     if (seq === vcutRequestSeq) vcutLoading.value = false
   }
-}
-
-interface UpstreamErrorParts {
-  // Best human-readable explanation: the proxy envelope's message, then the
-  // cleaned fetch message, then the proxy's machine code.
-  message: string
-  // Machine-readable code from the proxy envelope (e.g. "upstream_unavailable").
-  code: string
-  // HTTP status of the proxy response, when ofetch reported one.
-  status: number | null
-  // True when the response itself carried something to show. A bare network
-  // failure has none, so the UI can skip the "exact error" pill.
-  hasDetail: boolean
-}
-
-// Nuxt's $fetch (ofetch) throws an error carrying the parsed response body and
-// status for non-2xx replies. Pull the proxy's upstream message and code out of
-// it so the UI can explain WHY the request failed instead of only echoing
-// ofetch's "[GET] <url>: 502 Bad Gateway" wrapper.
-function upstreamErrorParts(e: unknown): UpstreamErrorParts {
-  const err = e as any
-  const data = err?.data
-  const dataMessage = typeof data?.message === 'string' ? data.message.trim() : ''
-  const code = typeof data?.error === 'string' ? data.error.trim() : ''
-  const statusRaw = err?.statusCode ?? err?.status
-  const status = typeof statusRaw === 'number' && Number.isFinite(statusRaw) ? statusRaw : null
-  const raw = (e instanceof Error ? e.message : String(e ?? '')) || ''
-  const cleaned = raw
-    .replace(/^\[[A-Z]+\]\s*"[^"]*"\s*/i, '')
-    .replace(/^:\s*/, '')
-    .replace(/\s*<no response>\s*$/i, '')
-    .trim()
-  return {
-    message: dataMessage || cleaned || code,
-    code,
-    status,
-    hasDetail: !!dataMessage || !!code || status !== null,
-  }
-}
-
-// "HTTP 502 (upstream_unavailable): Upstream status 500: upstream status 500"
-// Empty when the error carries no response detail (e.g. a network failure).
-function formatUpstreamDetail(e: unknown): string {
-  const { message, code, status, hasDetail } = upstreamErrorParts(e)
-  if (!hasDetail) return ''
-  const prefix = [status !== null ? `HTTP ${status}` : '', code ? `(${code})` : '']
-    .filter(Boolean)
-    .join(' ')
-  if (prefix && message && message !== code) return `${prefix}: ${message}`
-  return prefix || message
-}
-
-function friendlyVcutError(e: unknown): string {
-  // Our own timeout (see VCUT_TIMEOUT_MS) aborts the request.
-  if ((e as { name?: string })?.name === 'AbortError') {
-    return 'The radar proxy took too long to answer. Try again.'
-  }
-  // Surface a short, user-readable reason, keeping the proxy's own upstream
-  // message (and its code/status) instead of ofetch's "[GET] <url>: 502" text.
-  const { message, code } = upstreamErrorParts(e)
-  if (/Failed to fetch|NetworkError/i.test(`${code} ${message}`)) {
-    return 'Could not reach the radar proxy. Check your connection and try again.'
-  }
-  const text = formatUpstreamDetail(e) || message
-  if (!text) return 'Could not generate vertical cut. Please try again.'
-  return text.length > 200 ? text.slice(0, 200) + '…' : text
 }
 
 function getUtcDateCompact(offsetDays = 0): string {
@@ -1035,22 +973,17 @@ function getUtcDateCompact(offsetDays = 0): string {
   return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`
 }
 
-function friendlyTimeseriesError(e: unknown): string {
-  const { message, code, status } = upstreamErrorParts(e)
-  const haystack = `${code} ${message}`
-  if (/Failed to fetch|NetworkError/i.test(haystack)) {
-    return 'Could not reach the radar proxy. Check your connection and try again.'
-  }
-  // Any proxy error whose message/code names the upstream (unavailable,
-  // timeout, parse error, ...) means BMKG itself is the problem.
-  if (/upstream/i.test(haystack)) {
-    return 'BMKG upstream data is currently unavailable for this station (or has no point observation for this date).'
-  }
-  if (status !== null && status >= 500) {
-    return 'The radar proxy could not load this point right now. Please try again shortly.'
-  }
-  return message || 'Could not load point timeseries.'
-}
+// When a finished cut was scanned, e.g. "26 Dec 2026, 15:25".
+const vcutTimeLabel = computed(() => vcutResult.value
+  ? new Date(vcutResult.value.datetime_utc).toLocaleString('en-GB', {
+      day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+    })
+  : '')
+
+const TIMESERIES_DATES = [
+  { value: 'today', label: 'Today' },
+  { value: 'yesterday', label: 'Yesterday' },
+] as const
 
 function formatTimeseriesTime(p: RadarTimeseriesPoint): string {
   if (p.time_utc) {
@@ -1087,8 +1020,7 @@ async function requestTimeseries(lngLat?: { lat: number, lng: number }) {
   }
 
   if (!timeseriesStationId.value) {
-    timeseriesError.value = 'Radar station list is still loading.'
-    timeseriesErrorDetail.value = ''
+    timeseriesError.value = 'Station list unavailable'
     timeseriesOpen.value = true
     return
   }
@@ -1096,7 +1028,6 @@ async function requestTimeseries(lngLat?: { lat: number, lng: number }) {
   timeseriesOpen.value = true
   timeseriesLoading.value = true
   timeseriesError.value = ''
-  timeseriesErrorDetail.value = ''
   timeseriesResult.value = null
 
   const date = getUtcDateCompact(timeseriesDateOption.value === 'yesterday' ? 1 : 0)
@@ -1111,12 +1042,11 @@ async function requestTimeseries(lngLat?: { lat: number, lng: number }) {
       `${base}/api/timeseries/${timeseriesStationId.value}?${params}`,
       { retry: false },
     )
-    if (!res.ok) throw envelopeError(res, 'Could not load point timeseries.')
+    if (!res.ok) throw envelopeError(res, 'timeseries failed')
     timeseriesResult.value = res.data
   } catch (e) {
     console.warn('[radar] timeseries failed', e)
-    timeseriesError.value = friendlyTimeseriesError(e)
-    timeseriesErrorDetail.value = formatUpstreamDetail(e)
+    timeseriesError.value = requestErrorText(e)
   } finally {
     timeseriesLoading.value = false
   }
@@ -1824,7 +1754,7 @@ watch([mode, () => archive.window.value], () => {
   vcutRerun.cancel()
 })
 
-// Zoomed out the archive stops following the view, so say why. Closing the note
+// Zoomed out the archive stops following the view, so say so. Closing the note
 // lasts until the next time the map is zoomed out.
 const mapZoom = ref(DEFAULT_VIEW.zoom)
 const zoomNotice = computed(() => mode.value !== 'archive'
@@ -1836,6 +1766,17 @@ const zoomNotice = computed(() => mode.value !== 'archive'
       shown: archive.stationIds.value.length,
     }))
 const zoomNoticeClosed = ref(false)
+// The location question is open. The IP address is only sent after a yes.
+const askLocation = ref(false)
+async function answerLocation(allow: boolean) {
+  askLocation.value = false
+  saveLocationConsent(allow)
+  // A cached location is already where the map opened.
+  if (!allow || getCachedLocation()) return
+  const loc = await lookupUserLocation()
+  // Leave the view alone when the visitor moved the map in the meantime.
+  if (loc && inCoverage(loc) && !userMoved) map?.jumpTo({ center: [loc.lon, loc.lat], zoom: LOCAL_ZOOM })
+}
 watch(() => zoomNotice.value === null, (gone) => {
   if (gone) zoomNoticeClosed.value = false
 })
@@ -1936,7 +1877,7 @@ function cycleSpeed() {
   const i = SPEEDS.indexOf(speed.value)
   setSpeed(SPEEDS[(i + 1) % SPEEDS.length] ?? 1)
 }
-const speedLabel = computed(() => `${speed.value}x`)
+const speedLabel = computed(() => `${speed.value}×`)
 
 // Pre-load the playhead frame and the next WARM_AHEAD for the animated
 // stations in view. Re-run only when the visible set or the per-station
@@ -2398,8 +2339,10 @@ onMounted(async () => {
   // Stations and visitor IP location run in parallel.
   // Using visitor region directly avoids opening to the entire country,
   // which would trigger all 50 radar stations at once and suffocate the worker API.
-  const cached = getCachedLocation()
-  const locPromise = cached
+  const consent = locationConsent()
+  askLocation.value = consent === null
+  const cached = consent === false ? null : getCachedLocation()
+  const locPromise = cached || !consent
     ? Promise.resolve(cached)
     : lookupUserLocation(2500)
 
@@ -2409,10 +2352,9 @@ onMounted(async () => {
   ])
 
   const known = located && inCoverage(located) ? located : null
-  initMap(
-    known ? [known.lon, known.lat] : DEFAULT_VIEW.center,
-    known ? LOCAL_ZOOM : DEFAULT_VIEW.zoom,
-  )
+  if (known) initMap([known.lon, known.lat], LOCAL_ZOOM)
+  else if (consent) initMap(DEFAULT_VIEW.center, DEFAULT_VIEW.zoom)
+  else initMap(UNLOCATED_CENTER, LOCAL_ZOOM)
 
   // Nothing was fetched before this point, so the first load is only what is in view.
   viewReady = true
@@ -2570,400 +2512,222 @@ const tzAbbrev = computed(() => {
       </div>
     </div>
 
-    <!-- Lightning strike details: a design-system tooltip Teleported to <body> so
-         it is never clipped by the map's overflow-hidden container, positioned
-         at the strike (tracks pan via lightningScreen). Appears on hover. -->
-    <Teleport to="body">
-      <Transition name="pill">
-        <div
-          v-if="hoveredStrike && lightningScreen"
-          class="pointer-events-none fixed z-[60] w-max max-w-64 -translate-x-1/2 -translate-y-full select-none"
-          :style="{ left: `${lightningScreen.x}px`, top: `${lightningScreen.y - 10}px` }"
-          role="tooltip"
-          aria-label="Lightning strike details"
-        >
-          <div class="rounded-xl border border-border/60 bg-popover px-3 py-2 text-popover-foreground shadow-xl">
-            <div class="flex items-center gap-1.5 text-xs font-semibold tracking-tight">
-              <span aria-hidden="true">⚡</span><span>Lightning strike</span>
-            </div>
-            <div class="mt-1 space-y-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              <div>{{ hoveredStrike.time }}</div>
-              <div>{{ hoveredStrike.detail }}</div>
-              <div v-if="hoveredStrike.type">{{ hoveredStrike.type }}</div>
-            </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
-
-    <!-- Lightning sensor details: same card, same Teleport-to-body approach and
-         pointer behaviour as the strike card above, positioned at the sensor
-         ring. The header line is the only teal accent, so it reads as a
-         different card from the strike one. -->
-    <Teleport to="body">
-      <Transition name="pill">
-        <div
-          v-if="hoveredSensor && sensorScreen"
-          class="pointer-events-none fixed z-[60] w-max max-w-64 -translate-x-1/2 -translate-y-full select-none"
-          :style="{ left: `${sensorScreen.x}px`, top: `${sensorScreen.y - 10}px` }"
-          role="tooltip"
-          aria-label="Lightning sensor details"
-        >
-          <div class="rounded-xl border border-border/60 bg-popover px-3 py-2 text-popover-foreground shadow-xl">
-            <div class="flex items-center gap-1.5 text-xs font-semibold tracking-tight text-[#3B82F6]">
-              <span aria-hidden="true">◎</span><span>{{ hoveredSensor.title }}</span>
-            </div>
-            <div class="mt-1 space-y-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              <div v-for="row in hoveredSensor.rows" :key="row.label" class="flex items-baseline justify-between gap-3">
-                <span>{{ row.label }}</span>
-                <span class="tabular-nums text-foreground/85">{{ row.value }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
-
-    <Transition name="pill">
-      <div
-        v-if="stationsLoading"
-        class="absolute inset-x-0 top-0 z-10 flex justify-center pt-4"
-      >
-        <div class="rounded-full border border-border/60 bg-card/80 px-3 py-1 text-xs text-foreground/80 backdrop-blur-md">
-          Loading stations…
-        </div>
+    <!-- Lightning strike and sensor details, shown on hover. -->
+    <MapTooltip :at="hoveredStrike ? lightningScreen : null" title="Lightning strike">
+      <template #icon><span aria-hidden="true">⚡</span></template>
+      <template v-if="hoveredStrike">
+        <div>{{ hoveredStrike.time }}</div>
+        <div>{{ hoveredStrike.detail }}</div>
+        <div v-if="hoveredStrike.type">{{ hoveredStrike.type }}</div>
+      </template>
+    </MapTooltip>
+    <MapTooltip :at="hoveredSensor ? sensorScreen : null" :title="hoveredSensor?.title ?? ''">
+      <template #icon><span class="text-[#3B82F6]" aria-hidden="true">◎</span></template>
+      <div v-for="row in hoveredSensor?.rows" :key="row.label" class="flex items-baseline justify-between gap-3">
+        <span>{{ row.label }}</span>
+        <span class="tabular-nums text-foreground">{{ row.value }}</span>
       </div>
-    </Transition>
-    <Transition name="pill">
-      <div
-        v-if="stationsError"
-        class="absolute inset-x-0 top-0 z-10 flex justify-center pt-4"
-      >
-        <div class="rounded-full border border-destructive/40 bg-card/90 px-3 py-1 text-xs text-destructive backdrop-blur-md">
-          {{ stationsError }}
-        </div>
-      </div>
-    </Transition>
+    </MapTooltip>
 
     <!-- Top notices, stacked in one column so they cannot overlap. The column
-         ignores the pointer; only the close button takes clicks. -->
+         ignores the pointer; only the buttons take clicks. -->
     <div class="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-col items-center gap-2 sm:inset-x-4 sm:top-4">
       <Transition name="pill">
-        <div
-          v-if="zoomNotice && !zoomNoticeClosed && !vcutMode && !pointMode && !stationsLoading && !stationsError"
-          class="flex justify-center"
-        >
-          <div role="status" class="flex max-w-xl items-start gap-2 rounded-2xl border border-border/60 bg-card/90 px-3 py-2 text-xs shadow-lg backdrop-blur-md">
-            <span>{{ zoomNotice }}</span>
-            <button type="button" aria-label="Close this note" class="pointer-events-auto shrink-0 rounded-full px-1.5 text-muted-foreground hover:bg-foreground/10" @click="zoomNoticeClosed = true">×</button>
-          </div>
-        </div>
+        <MapNotice v-if="stationsLoading">Loading stations…</MapNotice>
       </Transition>
-      <!-- The lightning feed is down: the layer is on but BMKG sends nothing.
-           Plain text, so it reads on touch screens without a hover. -->
       <Transition name="pill">
-        <div
-          v-if="lightningUnavailable && !vcutMode && !pointMode && !stationsLoading && !stationsError"
-          class="flex justify-center"
-        >
-          <div role="status" class="flex max-w-xl flex-col gap-0.5 rounded-2xl border border-border/60 bg-card/90 px-3 py-2 text-xs shadow-lg backdrop-blur-md">
-            <p class="font-medium">{{ LIGHTNING_UNAVAILABLE_TITLE }}</p>
-            <p class="text-[11px] text-muted-foreground">{{ LIGHTNING_UNAVAILABLE_NOTE }}</p>
-          </div>
-        </div>
+        <MapNotice v-if="stationsError" tone="error">Station list unavailable</MapNotice>
+      </Transition>
+      <Transition name="pill">
+        <MapNotice v-if="vcutMode">
+          {{ vcutStart ? 'Tap the second point' : 'Tap the first point' }}
+          <Button variant="ghost" size="pill-sm" @click="cancelVcut">Cancel</Button>
+        </MapNotice>
+      </Transition>
+      <Transition name="pill">
+        <MapNotice v-if="pointMode">
+          Tap a point on the map
+          <Button variant="ghost" size="pill-sm" @click="cancelPointMode">Cancel</Button>
+        </MapNotice>
+      </Transition>
+      <Transition name="pill">
+        <LocationConsent v-if="askLocation && mapReady && !vcutMode && !pointMode" @answer="answerLocation" />
+      </Transition>
+      <Transition name="pill">
+        <MapNotice v-if="zoomNotice && !zoomNoticeClosed && !vcutMode && !pointMode && !stationsLoading && !stationsError">
+          {{ zoomNotice }}
+          <Button variant="ghost" size="pill-sm" aria-label="Close" @click="zoomNoticeClosed = true">×</Button>
+        </MapNotice>
+      </Transition>
+      <!-- The layer is on but BMKG sends nothing: an empty map must not read
+           as "no lightning". -->
+      <Transition name="pill">
+        <MapNotice v-if="lightningUnavailable && !vcutMode && !pointMode && !stationsLoading && !stationsError">
+          {{ LIGHTNING_UNAVAILABLE_TITLE }}
+        </MapNotice>
       </Transition>
     </div>
 
-    <!-- Product + station pickers. They live inside the card (bottom-left,
-         above the scrubber), so they scroll away with the map instead of
-         following the viewport. -->
-    <div class="absolute bottom-[10.5rem] left-3 z-10 flex items-center gap-2 sm:left-4" :class="mode === 'archive' ? 'sm:bottom-[8.25rem]' : 'sm:bottom-[5.25rem]'">
-      <RadarProductPicker :model-value="product" @update:model-value="setProduct" />
-      <RadarStationPicker :stations="stations" :anchor="activeAnchor" :model-value="selectedStationId" @update:model-value="pickStation" />
-    </div>
+    <!-- Everything at the bottom of the map is one column: pickers and legend,
+         then the bar. The bar can wrap to any height without covering them. It
+         lives inside the card, so it scrolls away with the map. -->
+    <div class="pointer-events-none absolute inset-x-3 bottom-[3.25rem] z-10 flex flex-col gap-2 sm:inset-x-4 sm:bottom-4 sm:gap-3">
+      <div class="flex flex-col-reverse gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div class="pointer-events-auto flex items-center gap-2 self-start sm:self-end">
+          <RadarProductPicker :model-value="product" @update:model-value="setProduct" />
+          <RadarStationPicker :stations="stations" :anchor="activeAnchor" :model-value="selectedStationId" @update:model-value="pickStation" />
+        </div>
+        <div class="flex items-end gap-2 self-end">
+          <RadarStatusIndicator
+            :loading="productsLoading > 0 || imagesInFlight > 0"
+            :count="inFlightTotal"
+            :failed="Object.keys(failedNow)"
+            :succeeded="succeededStationCount"
+            :names="stationNames"
+            :in-flight-stations="loadingStations"
+            :paused-seconds="pausedSeconds"
+            @retry="retryFailedStations"
+          />
+          <!-- The legend is opaque to the pointer so the map's "grab" cursor does
+               not show over it — it reads as UI, not a draggable surface. Drags
+               must start somewhere else on the map. -->
+          <RadarLegend :code="product" interactive class="pointer-events-auto w-40 sm:w-52" />
+        </div>
+      </div>
 
-    <!-- Status chip + colour key, bottom-right above the scrubber. The chip
-         sits on the legend's left in the same row; both disappear entirely
-         when there is nothing to report. -->
-    <div class="pointer-events-none absolute bottom-[13rem] right-3 z-10 flex items-end gap-2 sm:right-4" :class="mode === 'archive' ? 'sm:bottom-[8.25rem]' : 'sm:bottom-[5.25rem]'">
-      <RadarStatusIndicator
-        :loading="productsLoading > 0 || imagesInFlight > 0"
-        :count="inFlightTotal"
-        :failed="Object.keys(failedNow)"
-        :succeeded="succeededStationCount"
-        :names="stationNames"
-        :in-flight-stations="loadingStations"
-        :paused-seconds="pausedSeconds"
-        @retry="retryFailedStations"
-      />
-      <!-- The legend is opaque to the pointer so the map's "grab" cursor does
-           not show over it — it reads as UI, not a draggable surface. Drags
-           must start somewhere else on the map. -->
-      <RadarLegend :code="product" interactive class="pointer-events-auto w-40 sm:w-52" />
-    </div>
+      <div class="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 rounded-2xl border border-border/60 bg-card/95 px-3 pt-2.5 pb-3.5 shadow-xl sm:gap-3 sm:bg-card/80 sm:px-4 sm:py-2.5 sm:pe-16 sm:shadow-2xl sm:backdrop-blur-xl">
+        <MapToolButton label="VCUT, vertical cross-section" text="VCUT" :pressed="vcutMode" @click="vcutMode ? cancelVcut() : startVcut()">
+          <template #icon><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 13L14 3M3 3h.01M13 13h.01" stroke-linecap="round" /></svg></template>
+          <HoverCardText title="Vertical cross-section">Slice between two points on the map: dBZ by height.</HoverCardText>
+        </MapToolButton>
 
-    <!-- Combined action + player row: keep animation controls visible beside VCUT/nowcast. -->
-    <div class="absolute inset-x-3 bottom-[3.25rem] z-10 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-2.5 rounded-2xl border border-border/60 bg-card/95 px-3 pt-2.5 pb-3.5 pe-9 shadow-xl sm:inset-x-4 sm:bottom-4 sm:gap-3 sm:bg-card/80 sm:px-4 sm:py-2.5 sm:pe-16 sm:shadow-2xl sm:backdrop-blur-xl">
-      <HoverCardRoot :open-delay="200" :close-delay="120">
-        <HoverCardTrigger as-child>
-          <button type="button" aria-label="Map tools: vertical cut and point nowcast" :aria-pressed="vcutMode" class="flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors sm:h-8 sm:gap-1.5 sm:px-2.5 sm:text-[11px]" :class="vcutMode ? 'border-primary bg-primary text-primary-foreground' : 'border-border/60 text-foreground/75 hover:bg-foreground/10'" @click="vcutMode ? cancelVcut() : startVcut()">
-            <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 13L14 3M3 3h.01M13 13h.01" stroke-linecap="round" /></svg>
-            <span>VCUT</span>
-          </button>
-        </HoverCardTrigger>
-        <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
-          <p class="text-xs font-medium">VCUT — vertical cross-section</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Click this, then tap two points on the map. The radar makes a vertical slice between them (dBZ vs. height) for the latest frame.</p>
-        </HoverCardContent>
-      </HoverCardRoot>
+        <MapToolButton label="Rain Point" text="Rain Point" :pressed="pointMode || timeseriesOpen" @click="togglePointMode">
+          <template #icon><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5" stroke-dasharray="2 2" /><circle cx="8" cy="8" r="2" fill="currentColor" /></svg></template>
+          <HoverCardText title="Rain Point">Rain intensity at one point through the day.</HoverCardText>
+          <HoverCardText title="Shortcut" class="[@media(hover:none)]:hidden">Alt or Option + click on the map</HoverCardText>
+        </MapToolButton>
 
-      <!-- Rain Point / Perception button -->
-      <HoverCardRoot :open-delay="200" :close-delay="120">
-        <HoverCardTrigger as-child>
-          <button
-            type="button"
-            aria-label="Rain Perception: point radar timeseries"
-            :aria-pressed="pointMode || timeseriesOpen"
-            class="flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors sm:h-8 sm:gap-1.5 sm:px-2.5 sm:text-[11px]"
-            :class="(pointMode || timeseriesOpen) ? 'border-primary bg-primary text-primary-foreground shadow-sm' : 'border-border/60 text-foreground/75 hover:bg-foreground/10'"
-            @click="togglePointMode"
-          >
-            <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.5">
-              <circle cx="8" cy="8" r="5" stroke-dasharray="2 2" />
-              <circle cx="8" cy="8" r="2" fill="currentColor" />
-            </svg>
-            <span>Rain Point</span>
-          </button>
-        </HoverCardTrigger>
-        <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
-          <p class="text-xs font-medium">Rain Point — perception timeseries</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Tap this, then tap a point on the map. You'll see how rainfall intensity at that spot changes over time.</p>
-          <p class="mt-2 text-xs font-medium">Tip</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Or hold <kbd class="rounded border border-border/60 bg-background/40 px-1 py-px font-mono text-[10px]">Alt</kbd><span class="hidden sm:inline"> / </span><kbd class="rounded border border-border/60 bg-background/40 px-1 py-px font-mono text-[10px] sm:hidden">⌥</kbd><span class="hidden sm:inline">Option</span> + click anywhere on the map for a quick view.</p>
-        </HoverCardContent>
-      </HoverCardRoot>
+        <MapToolButton label="Lightning" text="Lightning" :pressed="lightningEnabled" @click="toggleLightningLayer()">
+          <template #icon><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.5 1 3 9h4l-1 6 7-9H9l.5-5z" /></svg></template>
+          <template #badge>
+            <Badge v-if="lightningEnabled && lightningStrikes.length > 0" tone="onPrimary">{{ lightningStrikes.length }}</Badge>
+          </template>
+          <HoverCardText title="Lightning">
+            {{ lightningUnavailable ? LIGHTNING_UNAVAILABLE_TITLE : 'Strikes from the last 3 minutes. Hover for time, kA and polarity.' }}
+          </HoverCardText>
+          <HoverCardText title="Sensors">Blue rings are online, dark blue offline. Hover for status.</HoverCardText>
+        </MapToolButton>
 
-      <!-- Lightning toggle, with the same hover card as Rain Point -->
-      <HoverCardRoot :open-delay="200" :close-delay="120">
-        <HoverCardTrigger as-child>
-          <button
-            type="button"
-            aria-label="Toggle lightning strikes"
-            :aria-pressed="lightningEnabled"
-            class="flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-colors sm:h-8 sm:gap-1.5 sm:px-2.5 sm:text-[11px]"
-            :class="lightningEnabled ? 'border-primary bg-primary text-primary-foreground shadow-sm' : 'border-border/60 text-foreground/75 hover:bg-foreground/10'"
-            @click="toggleLightningLayer()"
-          >
-            <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="currentColor" aria-hidden="true"><path d="M9.5 1 3 9h4l-1 6 7-9H9l.5-5z" /></svg>
-            <span>Lightning</span>
-            <span v-if="lightningEnabled && lightningStrikes.length > 0" class="rounded-full bg-background/25 px-1.5 text-[9px] tabular-nums">{{ lightningStrikes.length }}</span>
-          </button>
-        </HoverCardTrigger>
-        <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
-          <p class="text-xs font-medium">Lightning — live strikes</p>
-          <p v-if="lightningUnavailable" class="mt-1 text-[11px] leading-relaxed text-muted-foreground">{{ LIGHTNING_UNAVAILABLE_TITLE }}. {{ LIGHTNING_UNAVAILABLE_NOTE }}</p>
-          <p v-else class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Dots are strikes from the last 3 minutes. Hover one for its time, kA and polarity.</p>
-          <p class="mt-2 text-xs font-medium">Sensors</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">Rings are BMKG sensors: blue when online, dark blue when offline. Hover one for its status.</p>
-        </HoverCardContent>
-      </HoverCardRoot>
+        <!-- Sound cue toggle. The synthesized zap only plays once the user turns
+             it on — except that switching the lightning layer on switches the
+             sound on too (toggleLightningLayer). Hidden with the layer it
+             belongs to (the rule lives in soundButtonVisible). -->
+        <MapToolButton v-if="soundButtonVisible(lightningEnabled)" label="Lightning sound" :pressed="lightningSoundOn" @click="lightningSoundOn = !lightningSoundOn">
+          <template #icon>
+            <svg v-if="lightningSoundOn" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 2.5 4.5 5.5H2v5h2.5L8 13.5v-11z" /><path d="M10.6 5.2a.75.75 0 0 1 1.05.1 4.5 4.5 0 0 1 0 5.4.75.75 0 1 1-1.15-.96 3 3 0 0 0 0-3.48.75.75 0 0 1 .1-1.06z" /><path d="M12.7 3.2a.75.75 0 0 1 1.06.05 7.5 7.5 0 0 1 0 9.5.75.75 0 1 1-1.1-1.02 6 6 0 0 0 0-7.46.75.75 0 0 1 .04-1.07z" /></svg>
+            <svg v-else viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 2.5 4.5 5.5H2v5h2.5L8 13.5v-11z" /><path d="M11 6l3 3m0-3-3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none" /></svg>
+          </template>
+          <HoverCardText title="Lightning sound">A zap for new strikes, up to 3 a second. Silent in background tabs.</HoverCardText>
+        </MapToolButton>
 
-      <!-- Sound cue toggle, next to the lightning one. The synthesized zap
-           only plays once the user turns it on — except that switching the
-           lightning layer on switches the sound on too (toggleLightningLayer).
-           Hidden with the layer it belongs to (the rule lives in
-           soundButtonVisible). -->
-      <HoverCardRoot v-if="soundButtonVisible(lightningEnabled)" :open-delay="200" :close-delay="120">
-        <HoverCardTrigger as-child>
-          <button
-            type="button"
-            aria-label="Toggle lightning sound"
-            :aria-pressed="lightningSoundOn"
-            class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border transition-colors sm:h-8 sm:w-8"
-            :class="lightningSoundOn ? 'border-primary bg-primary text-primary-foreground shadow-sm' : 'border-border/60 text-foreground/75 hover:bg-foreground/10'"
-            @click="lightningSoundOn = !lightningSoundOn"
-          >
-            <svg v-if="lightningSoundOn" viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="currentColor" aria-hidden="true"><path d="M8 2.5 4.5 5.5H2v5h2.5L8 13.5v-11z" /><path d="M10.6 5.2a.75.75 0 0 1 1.05.1 4.5 4.5 0 0 1 0 5.4.75.75 0 1 1-1.15-.96 3 3 0 0 0 0-3.48.75.75 0 0 1 .1-1.06z" /><path d="M12.7 3.2a.75.75 0 0 1 1.06.05 7.5 7.5 0 0 1 0 9.5.75.75 0 1 1-1.1-1.02 6 6 0 0 0 0-7.46.75.75 0 0 1 .04-1.07z" /></svg>
-            <svg v-else viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="currentColor" aria-hidden="true"><path d="M8 2.5 4.5 5.5H2v5h2.5L8 13.5v-11z" /><path d="M11 6l3 3m0-3-3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none" /></svg>
-          </button>
-        </HoverCardTrigger>
-        <HoverCardContent side="top" :side-offset="8" align="start" :collision-padding="12" class="z-40 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-border/60 bg-popover/95 p-3 text-popover-foreground shadow-2xl backdrop-blur-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2">
-          <p class="text-xs font-medium">Lightning sound</p>
-          <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">A short zap on new strikes, up to 3 a second. Silent in background tabs.</p>
-        </HoverCardContent>
-      </HoverCardRoot>
-
-      <RadarTimeRangeBar v-model:mode="mode" />
-      <button class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-foreground/90 text-background transition-transform hover:scale-105 sm:h-8 sm:w-8" :aria-label="playing ? 'Pause' : 'Play'" @click="playing ? pause() : play()">
-        <svg v-if="playing" viewBox="0 0 16 16" class="h-3 w-3 fill-current sm:h-3.5 sm:w-3.5"><rect x="3" y="2.5" width="3" height="11" rx="0.5" /><rect x="10" y="2.5" width="3" height="11" rx="0.5" /></svg>
-        <svg v-else viewBox="0 0 16 16" class="h-3 w-3 fill-current sm:h-3.5 sm:w-3.5"><path d="M4 2.5L13 8L4 13.5V2.5Z" /></svg>
-      </button>
-      <span class="hidden w-12 shrink-0 text-center font-mono text-[11px] tabular-nums text-foreground/70 sm:inline">{{ currentTimeLabel }} {{ tzAbbrev }}</span>
-      <input
-        type="range"
-        name="radar-frame"
-        aria-label="Radar frame"
-        min="0"
-        :max="Math.max(0, totalFrames - 1)"
-        :value="frameIdx"
-        :class="['radar-scrubber-pill order-last min-w-0 grow basis-full', mode === 'archive' ? '' : 'sm:order-none sm:basis-0', isSafari ? 'thumb-pill' : '']"
-        @pointerenter="hold()"
-        @pointermove="hold()"
-        @input="handleSeek"
-      >
-      <span class="hidden w-16 shrink-0 text-right text-[11px] tabular-nums text-foreground/60 sm:inline">{{ playheadLabel }} / {{ totalFrames }}</span>
-      <span v-if="isForecast" class="shrink-0 rounded-full bg-foreground/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-foreground/70">Forecast</span>
-      <button type="button" class="shrink-0 rounded-full border border-border/60 px-2 py-1 text-[11px] font-medium tabular-nums text-foreground/75 transition-colors hover:bg-foreground/10 hover:text-foreground" aria-label="Animation speed" @click="cycleSpeed">{{ speedLabel }}</button>
+        <RadarTimeRangeBar v-model:mode="mode" />
+        <Button type="button" size="icon-pill" :aria-label="playing ? 'Pause' : 'Play'" @click="playing ? pause() : play()">
+          <svg fill="currentColor" aria-hidden="true" v-if="playing" viewBox="0 0 16 16"><rect x="3" y="2.5" width="3" height="11" rx="0.5" /><rect x="10" y="2.5" width="3" height="11" rx="0.5" /></svg>
+          <svg fill="currentColor" aria-hidden="true" v-else viewBox="0 0 16 16"><path d="M4 2.5L13 8L4 13.5V2.5Z" /></svg>
+        </Button>
+        <span class="shrink-0 whitespace-nowrap text-xs tabular-nums text-foreground">{{ currentTimeLabel }} {{ tzAbbrev }}</span>
+        <input
+          type="range"
+          name="radar-frame"
+          aria-label="Radar frame"
+          min="0"
+          :max="Math.max(0, totalFrames - 1)"
+          :value="frameIdx"
+          :class="['radar-scrubber-pill order-last min-w-40 grow basis-full', mode === 'archive' ? '' : 'sm:order-none sm:basis-0', isSafari ? 'thumb-pill' : '']"
+          @pointerenter="hold()"
+          @pointermove="hold()"
+          @input="handleSeek"
+        >
+        <span class="hidden shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground sm:inline">{{ playheadLabel }} / {{ totalFrames }}</span>
+        <Badge v-if="isForecast">Forecast</Badge>
+        <Button type="button" variant="quiet" size="pill" class="tabular-nums" :aria-label="`Animation speed, ${speedLabel}`" @click="cycleSpeed">{{ speedLabel }}</Button>
+      </div>
     </div>
 
     <!-- Vertical cut: ONE modal for the whole flow (loading / error / result).
-         Every dismiss path (Escape, backdrop, ×, Dismiss) runs
+         Every dismiss path (Escape, backdrop, ×, Close) runs
          dismissVcut(), which also clears the drawn line and endpoints. -->
     <Dialog :open="vcutDialogOpen" @update:open="onVcutDialogOpenChange">
       <!-- No auto-focus on open: the radar picker is the first focusable control
            here, and focusing it would open its list every time a cut finishes. -->
       <DialogContent class="max-w-3xl" @open-auto-focus="(e: Event) => e.preventDefault()">
-        <DialogHeader class="pr-6">
-          <DialogTitle class="text-base leading-snug">
-            Vertical cross-section
-            <template v-if="vcutResult"> · {{ vcutResult.station }} · {{ new Date(vcutResult.datetime_utc).toLocaleString() }}</template>
-          </DialogTitle>
-          <DialogDescription>Reflectivity in dBZ along the drawn line.</DialogDescription>
-          <p v-if="vcutStart && vcutEnd" class="font-mono text-[11px] text-muted-foreground">
-            Start {{ formatCoord(vcutStart[1], vcutStart[0]) }} → End {{ formatCoord(vcutEnd[1], vcutEnd[0]) }}
-          </p>
-          <!-- Radar selector, shown from the start like the Rain Perception
-               panel: loading, error and result all show it, and picking a
-               radar re-runs the cut for that radar. -->
-          <div v-if="stations.length" class="mt-1 flex items-center gap-1.5">
-            <span class="text-[11px] text-muted-foreground">Radar:</span>
-            <RadarStationPicker
-              :stations="stations"
-              :anchor="vcutAnchor"
-              :model-value="vcutPickedStationId"
-              @update:model-value="(id: string | null) => { if (id) setVcutStation(id) }"
-            />
-          </div>
+        <DialogHeader>
+          <DialogTitle>Vertical cross-section</DialogTitle>
+          <DialogDescription>
+            <span class="block">{{ vcutTimeLabel ? `${vcutTimeLabel} · ` : '' }}dBZ by height</span>
+            <span v-if="vcutStart && vcutEnd" class="block font-mono">
+              {{ formatCoord(vcutStart[1], vcutStart[0]) }} → {{ formatCoord(vcutEnd[1], vcutEnd[0]) }}
+            </span>
+          </DialogDescription>
         </DialogHeader>
 
-        <div v-if="vcutLoading" class="flex items-center justify-center gap-3 py-10 text-sm" role="status" aria-live="polite">
-          <span class="inline-block size-4 animate-spin rounded-full border-2 border-foreground/20 border-t-foreground" aria-hidden="true" />
-          <span>Generating vertical cut…</span>
-        </div>
-        <div v-else-if="vcutError" class="flex items-start gap-3 text-sm" role="alert">
-          <svg viewBox="0 0 20 20" class="mt-0.5 size-4 shrink-0 fill-destructive" aria-hidden="true">
-            <path d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16zm-.75-11.5a.75.75 0 0 1 1.5 0v4.25a.75.75 0 0 1-1.5 0V6.5zm.75 7.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2z" />
-          </svg>
-          <div class="min-w-0 flex-1">
-            <p class="font-medium text-foreground">Couldn't generate the vertical cut</p>
-            <p class="mt-1 text-xs leading-relaxed text-muted-foreground">{{ vcutError }}</p>
-            <div class="mt-3 flex items-center gap-2">
-              <button type="button" class="rounded-full border border-border/60 bg-foreground/5 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-foreground/10" @click="retryVcut">Try again</button>
-              <button type="button" class="rounded-full px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-foreground/5" @click="dismissVcut">Dismiss</button>
-            </div>
-          </div>
-        </div>
+        <!-- Shown from the start: loading, error and result all have it, and
+             picking a radar re-runs the cut for that radar. -->
+        <PanelField v-if="stations.length" label="Radar">
+          <RadarStationPicker
+            :stations="stations"
+            :anchor="vcutAnchor"
+            :model-value="vcutPickedStationId"
+            @update:model-value="(id: string | null) => { if (id) setVcutStation(id) }"
+          />
+        </PanelField>
+
+        <PanelState v-if="vcutLoading" loading />
+        <PanelState v-else-if="vcutError" title="No cross-section" :reason="vcutError">
+          <Button type="button" variant="quiet" size="pill" @click="retryVcut">Retry</Button>
+          <Button type="button" variant="ghost" size="pill" @click="dismissVcut">Close</Button>
+        </PanelState>
         <!-- Inner scroll container keeps the header and × visible on tall images. -->
         <div v-else-if="vcutResult" class="max-h-[55vh] overflow-y-auto rounded-lg bg-background/40 p-2 sm:p-3">
-          <img :src="vcutResult.image_url" alt="Vertical radar cross-section in dBZ" referrerpolicy="no-referrer" class="block w-full rounded-lg object-contain" @error="(e: Event) => { if (vcutResult!.image_url_original) { (e.target as HTMLImageElement).src = vcutResult!.image_url_original } }" />
+          <img :src="vcutResult.image_url" alt="Vertical cross-section in dBZ" referrerpolicy="no-referrer" class="block w-full rounded-lg object-contain" @error="(e: Event) => { if (vcutResult!.image_url_original) { (e.target as HTMLImageElement).src = vcutResult!.image_url_original } }" />
         </div>
       </DialogContent>
     </Dialog>
 
-    <!-- Rain Perception: ONE modal. Every dismiss path (Escape, backdrop, ×)
+    <!-- Rain Point: ONE modal. Every dismiss path (Escape, backdrop, ×)
          runs closeTimeseries(); the single × is DialogContent's own. -->
     <Dialog :open="timeseriesOpen" @update:open="(o: boolean) => { if (!o) closeTimeseries() }">
       <DialogContent>
-        <DialogHeader class="pr-6">
-          <DialogTitle class="flex items-center gap-2 text-sm leading-snug tracking-tight">
-            <span class="inline-block size-2 shrink-0 rounded-full bg-primary" />
-            Rain Perception · Point Timeseries
-          </DialogTitle>
-          <DialogDescription class="text-[11px]">
-            <span v-if="timeseriesCoords">
-              <span class="font-mono">
-                {{ timeseriesCoords.lat >= 0 ? '+' : '' }}{{ timeseriesCoords.lat.toFixed(3) }}°,
-                {{ timeseriesCoords.lon >= 0 ? '+' : '' }}{{ timeseriesCoords.lon.toFixed(3) }}°
-              </span>
-              <span v-if="timeseriesStationId" class="text-foreground/75"> · Anchor: {{ timeseriesStationId }}</span>
-            </span>
-            <template v-else>Alt-click anywhere on the map to sample that point.</template>
-          </DialogDescription>
+        <DialogHeader>
+          <DialogTitle>Rain Point</DialogTitle>
+          <DialogDescription class="font-mono">{{ timeseriesCoords ? formatCoord(timeseriesCoords.lat, timeseriesCoords.lon) : '' }}</DialogDescription>
         </DialogHeader>
 
-        <!-- Timeseries API Controls: Station & Date Picker -->
-        <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="flex items-center gap-1.5">
-            <span class="text-[11px] text-muted-foreground">Date:</span>
-            <div class="inline-flex rounded-full border border-border/60 bg-foreground/5 p-0.5">
-              <button
-                type="button"
-                class="rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors"
-                :class="timeseriesDateOption === 'today' ? 'bg-primary text-primary-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
-                @click="setTimeseriesDate('today')"
-              >
-                Today
-              </button>
-              <button
-                type="button"
-                class="rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors"
-                :class="timeseriesDateOption === 'yesterday' ? 'bg-primary text-primary-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'"
-                @click="setTimeseriesDate('yesterday')"
-              >
-                Yesterday
-              </button>
-            </div>
-          </div>
-
-          <div v-if="stations.length" class="flex items-center gap-1.5">
-            <span class="text-[11px] text-muted-foreground">Radar:</span>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <PanelField label="Date">
+            <SegmentedControl :model-value="timeseriesDateOption" :options="TIMESERIES_DATES" label="Date" @update:model-value="setTimeseriesDate" />
+          </PanelField>
+          <PanelField v-if="stations.length" label="Radar">
             <RadarStationPicker
               :stations="stations"
               :anchor="timeseriesCoords"
               :model-value="timeseriesStationId"
               @update:model-value="(id: string | null) => setTimeseriesStation(id ?? timeseriesStationId ?? '')"
             />
-          </div>
+          </PanelField>
         </div>
 
-        <div v-if="timeseriesLoading" class="flex flex-col items-center justify-center py-8 text-xs text-muted-foreground">
-          <span class="inline-block size-5 animate-spin rounded-full border-2 border-primary/20 border-t-primary" />
-          <span class="mt-2.5">Fetching point reflectivity from BMKG…</span>
-        </div>
+        <PanelState v-if="timeseriesLoading" loading />
+        <PanelState v-else-if="timeseriesError" title="No data for this point" :reason="timeseriesError">
+          <Button v-if="timeseriesDateOption === 'today'" type="button" variant="quiet" size="pill" @click="setTimeseriesDate('yesterday')">Show yesterday</Button>
+          <Button type="button" :variant="timeseriesDateOption === 'today' ? 'ghost' : 'quiet'" size="pill" @click="requestTimeseries()">Retry</Button>
+        </PanelState>
 
-        <div v-else-if="timeseriesError" class="my-4 rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-xs leading-relaxed text-destructive">
-          <p class="font-medium">Point observation unavailable</p>
-          <p class="mt-1 text-[11px] text-muted-foreground">{{ timeseriesError }}</p>
-          <p
-            v-if="timeseriesErrorDetail"
-            class="mt-2 rounded bg-destructive/10 px-2 py-1 font-mono text-[10px] break-all text-destructive"
-          >
-            {{ timeseriesErrorDetail }}
-          </p>
-          <div class="mt-2.5 flex items-center gap-2">
-            <button
-              v-if="timeseriesDateOption === 'today'"
-              type="button"
-              class="rounded-full border border-border/60 bg-foreground/5 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-foreground/10"
-              @click="setTimeseriesDate('yesterday')"
-            >
-              Check Yesterday
-            </button>
-            <button
-              type="button"
-              class="rounded-full px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-foreground/5"
-              @click="requestTimeseries()"
-            >
-              Retry
-            </button>
-          </div>
-        </div>
-
-        <div v-else-if="timeseriesResult" class="mt-3">
-          <div class="flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>{{ timeseriesResult.station }} · Date: {{ timeseriesResult.date_utc }} · Units: {{ timeseriesResult.units }}</span>
-            <span v-if="timeseriesResult.series.length" class="font-mono font-medium text-foreground">
-              Peak: {{ Math.max(...timeseriesResult.series.map(x => x.value)) }} {{ timeseriesResult.units }}
+        <div v-else-if="timeseriesResult">
+          <div class="flex items-center justify-between text-xs tabular-nums text-muted-foreground">
+            <span>{{ timeseriesResult.date_utc }} UTC</span>
+            <span v-if="timeseriesResult.series.length" class="font-medium text-foreground">
+              Peak {{ Math.max(...timeseriesResult.series.map(x => x.value)) }} {{ timeseriesResult.units }}
             </span>
           </div>
 
@@ -2984,7 +2748,7 @@ const tzAbbrev = computed(() => {
                 />
                 <span
                   v-if="i % Math.max(1, Math.ceil(timeseriesResult.series.length / 8)) === 0"
-                  class="absolute -bottom-4 left-1/2 -translate-x-1/2 whitespace-nowrap text-[9px] text-muted-foreground"
+                  class="absolute -bottom-4 left-1/2 -translate-x-1/2 whitespace-nowrap text-2xs tabular-nums text-muted-foreground"
                 >
                   {{ formatTimeseriesTime(p) }}
                 </span>
@@ -2993,42 +2757,20 @@ const tzAbbrev = computed(() => {
 
             <div class="mt-6 max-h-24 overflow-y-auto">
               <div class="flex flex-wrap gap-1.5">
-                <span
-                  v-for="(p, i) in timeseriesResult.series"
-                  :key="`chip-${i}`"
-                  class="inline-flex items-center gap-1 rounded-full bg-foreground/5 px-2 py-0.5 text-[10px] tabular-nums text-muted-foreground"
-                >
+                <Badge v-for="(p, i) in timeseriesResult.series" :key="`chip-${i}`">
                   <span class="size-1.5 rounded-full" :style="{ backgroundColor: p.color || 'var(--primary)' }" />
-                  <span>{{ formatTimeseriesTime(p) }}</span>
-                  <span class="font-semibold text-foreground">{{ p.value }}</span>
-                </span>
+                  <span class="font-normal">{{ formatTimeseriesTime(p) }}</span>
+                  <span>{{ p.value }}</span>
+                </Badge>
               </div>
             </div>
           </div>
-          <p v-else class="py-5 text-center text-xs text-muted-foreground">
-            No point readings recorded for this date.
+          <p v-else class="py-8 text-center text-xs text-muted-foreground">
+            No data for this date
           </p>
         </div>
       </DialogContent>
     </Dialog>
-
-    <Transition name="pill">
-      <div v-if="vcutMode" class="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center sm:inset-x-4 sm:top-4">
-        <div class="rounded-full border border-border/60 bg-card/90 px-3 py-1.5 text-center text-xs shadow-lg backdrop-blur-md">
-          {{ vcutStart ? 'Tap the second point to finish the vertical cut' : 'Tap the first point of the vertical cut' }}
-          <button type="button" class="pointer-events-auto ml-2 rounded-full px-1 text-muted-foreground hover:bg-foreground/10" @click="cancelVcut">Cancel</button>
-        </div>
-      </div>
-    </Transition>
-
-    <Transition name="pill">
-      <div v-if="pointMode" class="pointer-events-none absolute inset-x-3 top-3 z-20 flex justify-center sm:inset-x-4 sm:top-4">
-        <div class="rounded-full border border-border/60 bg-card/90 px-3 py-1.5 text-center text-xs shadow-lg backdrop-blur-md">
-          <span>Click any point on the map to sample rain perception</span>
-          <button type="button" class="pointer-events-auto ml-2 rounded-full px-1.5 text-muted-foreground hover:bg-foreground/10" @click="cancelPointMode">Cancel</button>
-        </div>
-      </div>
-    </Transition>
 
     <!-- Station radar frames are drawn here, on one canvas, rather than as
          one <img> per station. A 4084x4084 frame decoded into an <img> costs
@@ -3096,13 +2838,10 @@ const tzAbbrev = computed(() => {
               @mouseleave="setDotHover(null)"
               @wheel="onOverlayWheel"
             >
-              <div class="pointer-events-none flex items-center gap-1.5 whitespace-nowrap rounded-full border border-border/60 bg-card/90 px-2.5 py-1 text-[11px] font-medium text-foreground shadow-lg backdrop-blur-md">
+              <div class="pointer-events-none flex items-center gap-1.5 whitespace-nowrap rounded-full border border-border/60 bg-card/90 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg backdrop-blur-md">
                 <span class="font-mono">{{ s.id }}</span>
-                <span class="text-foreground/60">· {{ s.name }}</span>
-                <span
-                  v-if="stationStatus[s.id]?.noData"
-                  class="rounded-full bg-amber-400/15 px-1.5 py-px text-[10px] font-medium text-amber-500"
-                >No data</span>
+                <span class="font-normal text-muted-foreground">{{ s.name }}</span>
+                <Badge v-if="stationStatus[s.id]?.noData" tone="warning">No data</Badge>
               </div>
             </div>
           </Transition>

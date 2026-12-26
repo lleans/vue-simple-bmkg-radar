@@ -29,12 +29,11 @@ const { product: currentProduct } = useRadarApi()
           <template #fallback>
             <section
               aria-label="Live weather radar map of Indonesia"
-              class="flex h-dvh items-center justify-center px-6 text-center"
+              class="flex h-dvh flex-col items-center justify-center gap-1 px-6 text-center"
             >
-              <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
-                Loading the live BMKG weather radar map of Indonesia. The map needs
-                JavaScript; the guide below works without it.
-              </p>
+              <p class="text-sm text-muted-foreground">Loading map…</p>
+              <!-- Text only: with JavaScript on, browsers parse this as text. -->
+              <noscript class="text-sm text-muted-foreground">JavaScript required</noscript>
             </section>
           </template>
         </ClientOnly>

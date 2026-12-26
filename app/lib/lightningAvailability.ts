@@ -5,10 +5,8 @@
 // Pure: no refs, no timers. useLightning() feeds it the live state of both
 // sources, so the answer clears by itself the moment either source delivers.
 
-/** The notice's title. */
-export const LIGHTNING_UNAVAILABLE_TITLE = 'Lightning data is currently unavailable'
-/** The notice's second line, and the hover card's text while it applies. */
-export const LIGHTNING_UNAVAILABLE_NOTE = "BMKG's feed isn't sending data. This clears by itself when it returns."
+/** The notice on the map, and the hover card's text while it applies. */
+export const LIGHTNING_UNAVAILABLE_TITLE = 'Lightning data unavailable'
 
 export interface LightningAvailabilityInput {
   /** The LIGHTNING layer is switched on. */

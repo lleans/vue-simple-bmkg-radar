@@ -143,7 +143,7 @@ describe('useRadarArchive', () => {
     const done = archive.setStations(['JAK', 'SBY'], 'low')
     await vi.runAllTimersAsync()
     await done
-    expect(archive.error.value).toBe('Couldn’t load 1 of 2 stations.')
+    expect(archive.error.value).toBe('1 of 2 stations not loaded')
     expect(archive.loading.value).toBe(false)
     fetchMock.mockClear()
     fetchMock.mockImplementation(answerStation)
@@ -158,7 +158,7 @@ describe('useRadarArchive', () => {
     const done = archive.setStations(['JAK'], 'low')
     await vi.runAllTimersAsync()
     await done
-    expect(archive.error.value).toBe('Couldn’t load the archive.')
+    expect(archive.error.value).toBe('Archive not loaded')
   })
 
   it('shares one window and its lists between instances', async () => {

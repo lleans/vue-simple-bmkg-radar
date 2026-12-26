@@ -24,7 +24,7 @@ export const VCUT_MAX_AGE_MS = 48 * 60 * 60_000
 export const VCUT_DEBOUNCE_MS = 300
 
 export const VCUT_TOO_OLD_MESSAGE =
-  'That frame is more than 48 hours old, the limit for a vertical cut. Pick a more recent frame.'
+  'Frame older than 48 hours. Pick a newer one.'
 
 // The fallback when no frame is selected, unchanged from before.
 const FALLBACK_LOOKBACK_MS = 5 * 60_000
