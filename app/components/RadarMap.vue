@@ -2556,8 +2556,9 @@ const tzAbbrev = computed(() => {
       </Transition>
     </div>
 
-    <!-- Everything at the bottom of the map is one column: pickers and legend,
-         the bar, then the credit. The bar can wrap to any height without covering them. It
+    <!-- Everything at the bottom of the map is one column: the pickers and the
+         right-hand group (status, legend, credit) share a row, and the bar sits
+         below it. The bar can wrap to any height without covering them. It
          lives inside the card, so it scrolls away with the map. -->
     <div class="pointer-events-none absolute inset-x-3 bottom-[3.25rem] z-10 flex flex-col gap-2 sm:inset-x-4 sm:bottom-4 sm:gap-3">
       <div class="flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between">
@@ -2584,27 +2585,28 @@ const tzAbbrev = computed(() => {
             <LocationConsent v-if="askLocation && mapReady && !vcutMode && !pointMode" @answer="answerLocation" />
           </Transition>
         </div>
-        <div class="flex items-end gap-2 self-end">
-          <RadarStatusIndicator
-            :loading="productsLoading > 0 || imagesInFlight > 0"
-            :count="inFlightTotal"
-            :failed="Object.keys(failedNow)"
-            :succeeded="succeededStationCount"
-            :names="stationNames"
-            :in-flight-stations="loadingStations"
-            :paused-seconds="pausedSeconds"
-            @retry="retryFailedStations"
-          />
-          <!-- The legend is opaque to the pointer so the map's "grab" cursor does
-               not show over it — it reads as UI, not a draggable surface. Drags
-               must start somewhere else on the map. -->
-          <RadarLegend :code="product" interactive class="pointer-events-auto w-40 sm:w-52" />
+        <!-- The credit sits under the status and legend, right-aligned. The min
+             width (256px) is the status and legend row: the credit takes the
+             space left beside the pickers and wraps to two lines in it. -->
+        <div class="flex flex-col items-end gap-2 self-end sm:min-w-64 sm:flex-1">
+          <div class="flex items-end gap-2">
+            <RadarStatusIndicator
+              :loading="productsLoading > 0 || imagesInFlight > 0"
+              :count="inFlightTotal"
+              :failed="Object.keys(failedNow)"
+              :succeeded="succeededStationCount"
+              :names="stationNames"
+              :in-flight-stations="loadingStations"
+              :paused-seconds="pausedSeconds"
+              @retry="retryFailedStations"
+            />
+            <!-- The legend is opaque to the pointer so the map's "grab" cursor does
+                 not show over it — it reads as UI, not a draggable surface. Drags
+                 must start somewhere else on the map. -->
+            <RadarLegend :code="product" interactive class="pointer-events-auto w-40 sm:w-52" />
+          </div>
+          <MapCredit />
         </div>
-      </div>
-
-      <!-- The credit sits in its own row above the bar. -->
-      <div class="flex justify-end">
-        <MapCredit />
       </div>
 
       <div class="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 rounded-2xl border border-border/60 bg-card/95 px-3 pt-2.5 pb-3.5 shadow-xl sm:gap-3 sm:bg-card/80 sm:px-4 sm:py-2.5 sm:pe-16 sm:shadow-2xl sm:backdrop-blur-xl">
