@@ -7,7 +7,8 @@ import type { ImageResolution, RadarFrame } from './useRadarApi'
 import { useRadarApi } from './useRadarApi'
 import { withRetry } from './useRadarFetch'
 import { archiveResolution, archiveWindow } from '~/lib/archiveWindow'
-import { withCorsReadableFrame } from '~/lib/radarFrameUrl'
+import { routeFrame } from '~/lib/radarFrameUrl'
+import { radarProductInfo } from './radarProducts'
 
 interface ArchiveEnvelope {
   ok: boolean
@@ -29,7 +30,9 @@ const ARCHIVE_RETRY_MS = 1000
 const PARALLEL_REQUESTS = 3
 
 interface ArchiveWindow { startMs: number, endMs: number }
-interface Job { key: string, url: string }
+// `code` is the product the request was made for: its frames are routed with it,
+// even if the user has switched product while the request was in flight.
+interface Job { key: string, url: string, code: string }
 
 // Shared by every caller (the map and the time-range bar). Requests only happen
 // in the browser.
@@ -82,7 +85,7 @@ export const useRadarArchive = () => {
   )
   const endUtc = computed(() => (timeWindow.value ? compact(timeWindow.value.endMs) : null))
 
-  function start({ key, url }: Job) {
+  function start({ key, url, code }: Job) {
     const ac = new AbortController()
     const request = async () => {
       try {
@@ -92,7 +95,11 @@ export const useRadarArchive = () => {
         )
         if (ac.signal.aborted) return
         if (!res.ok) throw new Error(res.message ?? res.error ?? 'archive request failed')
-        lists.value = { ...lists.value, [key]: (res.data?.frames ?? []).map(withCorsReadableFrame) }
+        const info = radarProductInfo(code)
+        lists.value = {
+          ...lists.value,
+          [key]: (res.data?.frames ?? []).map(f => routeFrame(f, code, info.rainFrom, info.numbered)),
+        }
       } catch {
         if (ac.signal.aborted) return
         failed.value = { ...failed.value, [key]: true }
@@ -117,9 +124,11 @@ export const useRadarArchive = () => {
   async function load() {
     const w = timeWindow.value
     if (!w) return
+    const product = code.value!
     const wanted = stationIds.value.map(id => ({
       key: keyOf(id),
-      url: `${base}/api/archive/${id}?${new URLSearchParams({ product: code.value!, start: compact(w.startMs), end: compact(w.endMs), resolution: size.value! })}`,
+      url: `${base}/api/archive/${id}?${new URLSearchParams({ product, start: compact(w.startMs), end: compact(w.endMs), resolution: size.value! })}`,
+      code: product,
     }))
     const keys = new Set(wanted.map(j => j.key))
     for (const [key, { ac }] of running) {

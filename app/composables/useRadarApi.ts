@@ -3,9 +3,9 @@
 // Worker already caches via the Cloudflare Cache API; we just avoid
 // re-fetching during a 30s animation cycle.
 
-import type { RadarProductCode } from './radarProducts'
+import { radarProductInfo, type RadarProductCode } from './radarProducts'
 import { withRetry } from './useRadarFetch'
-import { withCorsReadableFrame } from '~/lib/radarFrameUrl'
+import { routeFrame } from '~/lib/radarFrameUrl'
 import { refreshCacheQuery } from '~/lib/radarTimeline'
 import { backoffUntil, isRateLimited, parseRetryAfterSeconds } from '~/lib/radarBackoff'
 
@@ -17,8 +17,11 @@ export interface RadarStation {
 }
 
 export interface RadarFrame {
+  // The image the mosaic draws. For a combined product (HWIND, SSA) this is
+  // the plain product's rain image, and annotated_url is the combined one.
   url: string
   url_original?: string
+  annotated_url?: string
   time_utc: string
   forecast_offset_minutes: number | null
 }
@@ -189,10 +192,13 @@ export const useRadarApi = () => {
         if (product.value !== code || resolution.value !== requestedResolution) return null
         if (res.ok) {
           // Full-resolution frames come back as bucket URLs the mosaic cannot read; route them via wsrv.
+          // Combined products are split into rain and annotated images (see routeFrame).
+          const info = radarProductInfo(code)
+          const rainFrom = info.rainFrom
           const data: RadarProduct = {
             ...res.data,
-            latest: withCorsReadableFrame(res.data.latest),
-            last_hour: (res.data.last_hour ?? []).map(withCorsReadableFrame),
+            latest: routeFrame(res.data.latest, code, rainFrom, info.numbered),
+            last_hour: (res.data.last_hour ?? []).map(f => routeFrame(f, code, rainFrom, info.numbered)),
           }
           productsByStation.value = { ...productsByStation.value, [stationId]: data }
           fetchedAtByStation.value = { ...fetchedAtByStation.value, [stationId]: Date.now() }
