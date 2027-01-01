@@ -21,32 +21,48 @@
 //     (smoothEchoSample), so contours are curves, not texel-long steps;
 //     bilinear weights the 2x2 footprint (echoEdgeSample), at about half the
 //     GPU time on a large canvas.
+//   - Markings (wind barbs, storm numbers) of the combined products are a
+//     second layer: an RG8 coverage per frame, from the rain and combined
+//     images (radarAnnotations.ts). The shader draws them with an outline over
+//     the rain. Their colours are uniforms, so a theme switch is a repaint.
 //
 // The per-pixel rule is documented in radarMosaic.ts; mosaicPixel there is the
-// CPU reference for the shader below.
+// CPU reference for the rain part of the shader (radarMosaicShader.ts).
 //
 // Reading frames: the frame pixels are read back with getImageData, so the
 // frame must come from a CORS-enabled response. A tainted frame makes
 // getImageData throw; draw() then returns false and the caller paints the
-// Canvas2D overlay instead.
+// Canvas2D overlay instead. A failed marking drops only that station's
+// markings: the rain is still drawn.
 
 import {
   MOSAIC_ALPHA,
-  ECHO_EDGE_BAND,
-  SMOOTH_EDGE_THRESHOLD,
-  SMOOTH_EDGE_BAND,
-  smoothContoursEnabled,
   MOSAIC_MAX_STATIONS,
   buildPaletteLut,
   createColourIndexer,
-  createEchoClassifier,
   paletteIndicesFromRgba,
-  shouldInvalidateLayers,
-  splitFrameRgba,
+  smoothContoursEnabled,
   type ColourIndexer,
-  type EchoClassifier,
-  type FrameSplitResult,
 } from './radarMosaic'
+import {
+  markGeometry,
+  markingCoverage,
+  markingCoverageByColour,
+  paletteIndicesWithoutDark,
+  type MarkingInk,
+} from './radarAnnotations'
+import { FRAGMENT_SHADER, VERTEX_SHADER } from './radarMosaicShader'
+import { LABEL_MIN_HEIGHT_CSS, LABEL_PAD_CSS, placeStormNumbers, type LabelDisc, type StormNumber } from './radarStormNumbers'
+import { RadarLabelPass } from './radarLabelGl'
+
+/** The combined image of a frame: its markings are drawn over the rain. */
+export interface MosaicMarks {
+  /** Its URL: the cache key for its marking layer. */
+  url: string
+  bitmap: CanvasImageSource
+  /** Storm-cell numbers of the image, drawn as labels (absent: none, or not read). */
+  numbers?: readonly StormNumber[]
+}
 
 export interface MosaicDisc {
   /** Frame URL: the cache key for its GPU layer. */
@@ -58,175 +74,20 @@ export interface MosaicDisc {
   radius: number
   /** Strength (1 undimmed, DIMMED_STRENGTH dimmed). */
   strength: number
+  /** Markings to draw over the rain. Absent for a plain product or when markings are hidden. */
+  marks?: MosaicMarks
+  /**
+   * The rain image failed: `bitmap` is the combined image instead, indexed
+   * without its dark markings, and its markings are the dark pixels.
+   */
+  alone?: boolean
 }
 
-// Full-viewport quad from gl_VertexID, so no vertex buffer is needed.
-const VERTEX_SHADER = `#version 300 es
-const vec2 CORNERS[4] = vec2[4](
-  vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0)
-);
-void main() {
-  gl_Position = vec4(CORNERS[gl_VertexID], 0.0, 1.0);
+/** How the markings look: their colours and the device px per CSS px. */
+export interface MosaicLook {
+  ink: MarkingInk
+  scale: number
 }
-`
-
-// Mirrors mosaicPixel() in radarMosaic.ts. Keep the two in step.
-const FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2DArray;
-precision highp sampler2D;
-
-const int MAX_STATIONS = ${MOSAIC_MAX_STATIONS};
-
-uniform sampler2DArray u_frames;   // R8 palette indices, one layer per frame
-uniform sampler2D u_lut;           // 256x1 RGBA, texel k = colour of index k
-uniform sampler2DArray u_annos;    // RGBA8 annotations, one layer per frame
-uniform int u_has_annos;           // 1 if current product has annotations, 0 if echo-only
-uniform vec2 u_size;               // canvas size, device px
-uniform float u_alpha;             // layer opacity
-uniform int u_count;               // stations in use
-uniform int u_smooth;              // 1: cubic B-spline contours, 0: bilinear
-uniform vec4 u_disc[MAX_STATIONS]; // cx, cy (y down), radius, strength
-uniform int u_layer[MAX_STATIONS]; // texture layer of each station's frame
-
-out vec4 o_color;
-
-// Palette index (0..255) of one texel of one layer.
-float tap(ivec2 t, int layer) {
-  return texelFetch(u_frames, ivec3(t, layer), 0).r * 255.0;
-}
-
-// Cubic B-spline weights for the taps at -1, 0, +1, +2 (bsplineWeights in radarMosaic.ts).
-vec4 bsw(float t) {
-  float t2 = t * t;
-  float t3 = t2 * t;
-  float u = 1.0 - t;
-  return vec4(u * u * u, 3.0 * t3 - 6.0 * t2 + 4.0, -3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0, t3) / 6.0;
-}
-
-void main() {
-  // gl_FragCoord is y-up; the station centres are y-down, like the page.
-  vec2 p = vec2(gl_FragCoord.x, u_size.y - gl_FragCoord.y);
-  float bestScore = 0.0;
-  int bestIndex = 0;
-  float maxWeight = 0.0;
-  vec4 annoAcc = vec4(0.0);
-
-  for (int i = 0; i < MAX_STATIONS; i++) {
-    if (i >= u_count) break;
-    vec4 disc = u_disc[i];
-    vec2 off = p - disc.xy;
-    float d = length(off) / disc.z;
-    if (d >= 1.0) continue;
-    float w = disc.w; // hard circle: d < 1 is already checked above
-    if (w <= 0.0) continue;
-
-    // Position in the frame square, 0..1 on each side. Linear filtering
-    // interpolates the index between source pixels; rounding below picks a
-    // palette entry, so colours are never blended.
-    vec2 uv = off / (2.0 * disc.z) + 0.5;
-    int layer = u_layer[i];
-
-    // Annotations (HWIND wind barbs, SSA markers): premultiplied RGBA sampled linearly.
-    if (u_has_annos != 0) {
-      vec4 annoSample = texture(u_annos, vec3(uv, float(layer)));
-      if (annoSample.a > 0.0) {
-        float aA = annoSample.a * w;
-        vec3 aRgb = annoSample.rgb * w;
-        float oneMinus = 1.0 - annoAcc.a;
-        annoAcc.rgb += aRgb * oneMinus;
-        annoAcc.a += aA * oneMinus;
-      }
-    }
-
-    // The four nearest texels and the bilinear fractions.
-    ivec2 edgeMax = ivec2(textureSize(u_frames, 0).xy) - 1;
-    vec2 st = uv * vec2(edgeMax + 1) - 0.5;
-    vec2 base = floor(st);
-    vec2 f = st - base;
-    float edgeAlpha;
-    float echoIdx;
-    if (u_smooth == 1) {
-      // 4x4 footprint, cubic B-spline (smoothEchoSample in radarMosaic.ts).
-      vec4 wx = bsw(f.x);
-      vec4 wy = bsw(f.y);
-      float presence = 0.0;
-      float weighted = 0.0;
-      for (int jy = 0; jy < 4; jy++) {
-        for (int ix = 0; ix < 4; ix++) {
-          ivec2 q = clamp(ivec2(base) + ivec2(ix - 1, jy - 1), ivec2(0), edgeMax);
-          float tv = tap(q, layer);
-          float tw = wx[ix] * wy[jy] * step(0.5, tv);
-          presence += tw;
-          weighted += tw * tv;
-        }
-      }
-      edgeAlpha = smoothstep(${SMOOTH_EDGE_THRESHOLD.toFixed(4)} - ${SMOOTH_EDGE_BAND.toFixed(4)}, ${SMOOTH_EDGE_THRESHOLD.toFixed(4)} + ${SMOOTH_EDGE_BAND.toFixed(4)}, presence);
-      if (edgeAlpha <= 0.0) continue;
-      echoIdx = weighted / presence;
-    } else {
-      ivec2 p0 = clamp(ivec2(base), ivec2(0), edgeMax);
-      ivec2 p1 = clamp(ivec2(base) + 1, ivec2(0), edgeMax);
-      vec4 taps = vec4(
-        tap(p0, layer),
-        tap(ivec2(p1.x, p0.y), layer),
-        tap(ivec2(p0.x, p1.y), layer),
-        tap(p1, layer)
-      );
-      vec4 bw = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-      // Echo presence per tap (index 0 = no echo), and each tap's weight among echo taps.
-      vec4 ew = bw * step(vec4(0.5), taps);
-      // Presence: bilinear average of the echo mask. Alpha is a narrow smoothstep
-      // around 0.5 (ECHO_EDGE_BAND in radarMosaic.ts), so the edge is sharp.
-      float presence = dot(ew, vec4(1.0));
-      edgeAlpha = smoothstep(0.5 - ${ECHO_EDGE_BAND.toFixed(4)}, 0.5 + ${ECHO_EDGE_BAND.toFixed(4)}, presence);
-      if (edgeAlpha <= 0.0) continue;
-      // Colour: the index averaged over the echo taps only, rounded to a palette entry.
-      echoIdx = dot(ew, taps) / presence;
-    }
-    int v = int(floor(echoIdx + 0.5));
-    if (v == 0) continue;
-
-    float aS = edgeAlpha * w; // this station's alpha: presence x circle x strength
-    maxWeight = max(maxWeight, aS);
-    float score = float(v) * w;
-    if (score > bestScore) {
-      bestScore = score;
-      bestIndex = v;
-    }
-  }
-
-  if (u_has_annos == 0) {
-    if (bestIndex == 0) {
-      o_color = vec4(0.0);
-      return;
-    }
-    vec3 rgb = texelFetch(u_lut, ivec2(bestIndex, 0), 0).rgb;
-    float a = maxWeight * u_alpha;
-    o_color = vec4(rgb * a, a); // premultiplied, as the canvas expects
-    return;
-  }
-
-  vec4 echoColor = vec4(0.0);
-  if (bestIndex > 0) {
-    vec3 rgb = texelFetch(u_lut, ivec2(bestIndex, 0), 0).rgb;
-    float a = maxWeight * u_alpha;
-    echoColor = vec4(rgb * a, a); // premultiplied, as the canvas expects
-  }
-
-  if (bestIndex == 0 && annoAcc.a <= 0.0) {
-    o_color = vec4(0.0);
-    return;
-  }
-
-  float oneMinusAnno = 1.0 - annoAcc.a;
-  o_color = vec4(
-    annoAcc.rgb + echoColor.rgb * oneMinusAnno,
-    annoAcc.a + echoColor.a * oneMinusAnno
-  );
-}
-`
 
 const CONTEXT_OPTIONS: WebGLContextAttributes = {
   alpha: true,
@@ -241,6 +102,15 @@ const CONTEXT_OPTIONS: WebGLContextAttributes = {
 // readback every paint. Cleared when the set grows past this.
 const MAX_FAILED_URLS = 256
 
+/** Layer for `url` that no URL in `needed` is using: an empty slot, else one not needed. */
+function pickSlot(slots: readonly string[], needed: ReadonlySet<string>): number {
+  const empty = slots.indexOf('')
+  if (empty >= 0) return empty
+  const i = slots.findIndex(u => !needed.has(u))
+  if (i < 0) throw new Error('radar mosaic: no free layer')
+  return i
+}
+
 export class RadarMosaicGl {
   readonly canvas: HTMLCanvasElement
   private gl: WebGL2RenderingContext
@@ -249,27 +119,38 @@ export class RadarMosaicGl {
   private vao: WebGLVertexArrayObject | null = null
   private frames: WebGLTexture | null = null
   private lut: WebGLTexture | null = null
-  private annos: WebGLTexture | null = null
+  private marks: WebGLTexture | null = null
+  private labels: RadarLabelPass | null = null
+  private labelsBroken = false
   private loc: {
     frames: WebGLUniformLocation | null
     lut: WebGLUniformLocation | null
-    annos: WebGLUniformLocation | null
-    hasAnnos: WebGLUniformLocation | null
     size: WebGLUniformLocation | null
     alpha: WebGLUniformLocation | null
     count: WebGLUniformLocation | null
     smooth: WebGLUniformLocation | null
     disc: WebGLUniformLocation | null
     layer: WebGLUniformLocation | null
+    marksTex: WebGLUniformLocation | null
+    markLayer: WebGLUniformLocation | null
+    marksOn: WebGLUniformLocation | null
+    inkBlack: WebGLUniformLocation | null
+    inkRed: WebGLUniformLocation | null
+    halo: WebGLUniformLocation | null
+    markGeom: WebGLUniformLocation | null
   } | null = null
   private maxLayers = 0
   private layers = 0
   private edge = 0
   private slotUrl: string[] = []
+  // Marking layers: their own array, at the frames' edge. Allocated only when a
+  // station has markings; a 1x1 placeholder stands in for plain products.
+  private markLayers = 0
+  private markEdge = 0
+  private markSlotUrl: string[] = []
+  private failedMarks = new Set<string>()
   private palette: readonly string[] | null = null
-  private hasAnnotations = false
   private indexer: ColourIndexer | null = null
-  private classifier: EchoClassifier | null = null
   private scratch: { canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D } | null = null
   private failed = new Set<string>()
   private disposed = false
@@ -321,14 +202,10 @@ export class RadarMosaicGl {
   /**
    * Compose the discs into the canvas. Returns false when nothing was drawn
    * (context lost, a frame could not be read, or GL failed), and the caller
-   * must then paint the Canvas2D fallback.
+   * must then paint the Canvas2D fallback. A marking that cannot be read or
+   * uploaded is dropped for its station only.
    */
-  draw(
-    discs: readonly MosaicDisc[],
-    palette: readonly string[],
-    edge: number,
-    hasAnnotations: boolean = false,
-  ): boolean {
+  draw(discs: readonly MosaicDisc[], palette: readonly string[], edge: number, look: MosaicLook): boolean {
     if (!this.usable) return false
     const gl = this.gl
     const w = this.canvas.width
@@ -350,26 +227,35 @@ export class RadarMosaicGl {
       usable.push(d)
     }
 
+    // Markings still to upload, by URL, and their coverage when it is already computed.
+    const wantMarks = new Map<string, MosaicDisc>()
+    const coverage = new Map<string, Uint8Array>()
+    for (const d of usable) {
+      if (d.marks && !this.failedMarks.has(d.marks.url) && !wantMarks.has(d.marks.url)) wantMarks.set(d.marks.url, d)
+    }
+
     let current: string | null = null
     try {
-      if (shouldInvalidateLayers(this.palette, palette, this.hasAnnotations, hasAnnotations)) {
-        if (palette !== this.palette) this.setPalette(palette)
-        this.hasAnnotations = hasAnnotations
-        this.slotUrl = this.slotUrl.map(() => '')
-        this.edge = 0
-      }
+      if (palette !== this.palette) this.setPalette(palette)
       if (edge !== this.edge || urls.size > this.layers) this.allocate(edge, urls.size)
       for (const url of urls) {
         if (this.slotUrl.includes(url)) continue
         current = url
         const d = usable.find(x => x.url === url)!
-        const slot = this.freeSlot(urls)
-        if (this.hasAnnotations) {
-          const { echoIndices, annotationRgba } = this.framePixelsOf(d.bitmap, edge)
-          this.uploadLayer(slot, url, echoIndices, annotationRgba)
-        } else {
-          const indices = this.indicesOf(d.bitmap, edge)
-          this.uploadLayerEchoOnly(slot, url, indices)
+        const pixels = this.pixelsOf(d.bitmap, edge)
+        const indices = d.alone
+          ? paletteIndicesWithoutDark(pixels, this.indexer!)
+          : paletteIndicesFromRgba(pixels, this.indexer!)
+        this.uploadLayer(pickSlot(this.slotUrl, urls), url, indices)
+        // The rain pixels are in hand: take the markings from them now. A failure
+        // drops only these markings, so the draw goes on.
+        if (d.marks && wantMarks.get(d.marks.url) === d) {
+          try {
+            coverage.set(d.marks.url, this.coverageOf(d, edge, pixels))
+          } catch {
+            wantMarks.delete(d.marks.url)
+            this.failedMarks.add(d.marks.url)
+          }
         }
       }
       current = null
@@ -384,15 +270,55 @@ export class RadarMosaicGl {
       return false
     }
 
+    // Marking layers: allocated at most once per size, filled per URL. A failure
+    // here only drops those markings, never the rain.
+    const neededMarks = new Set(wantMarks.keys())
+    let marksOk = true
+    if (neededMarks.size > 0) {
+      try {
+        if (edge !== this.markEdge || neededMarks.size > this.markLayers) this.allocateMarks(edge, neededMarks.size)
+      } catch {
+        marksOk = false
+      }
+    }
+    if (marksOk) {
+      for (const [url, d] of wantMarks) {
+        if (this.markSlotUrl.includes(url)) continue
+        try {
+          const cov = coverage.get(url) ?? this.coverageOf(d, edge)
+          this.uploadMarks(pickSlot(this.markSlotUrl, neededMarks), url, cov)
+        } catch {
+          this.failedMarks.add(url)
+          if (this.failedMarks.size > MAX_FAILED_URLS) this.failedMarks.clear()
+        }
+      }
+    }
+
     const disc = new Float32Array(MOSAIC_MAX_STATIONS * 4)
+    const labelDiscs: LabelDisc[] = []
     const layer = new Int32Array(MOSAIC_MAX_STATIONS)
+    const markLayer = new Int32Array(MOSAIC_MAX_STATIONS).fill(-1)
+    const markGeom = new Float32Array(MOSAIC_MAX_STATIONS * 4)
     let count = 0
+    let anyMarks = false
     for (const d of usable) {
       if (count >= MOSAIC_MAX_STATIONS) break
       const slot = this.slotUrl.indexOf(d.url)
       if (slot < 0) continue
       disc.set([d.cx, d.cy, d.radius, d.strength], count * 4)
       layer[count] = slot
+      if (d.marks?.numbers?.length) labelDiscs.push({ cx: d.cx, cy: d.cy, radius: d.radius, numbers: d.marks.numbers })
+      if (marksOk && d.marks) {
+        const ms = this.markSlotUrl.indexOf(d.marks.url)
+        if (ms >= 0) {
+          markLayer[count] = ms
+          anyMarks = true
+          // Spread and outline as uv distances; the diameter in device px is the uv unit.
+          const g = markGeometry(d.radius, this.markEdge, look.scale)
+          const diameter = 2 * d.radius
+          markGeom.set([g.spreadPx / diameter, g.haloPx / diameter, g.gain, g.cubic ? 1 : 0], count * 4)
+        }
+      }
       count++
     }
 
@@ -406,19 +332,44 @@ export class RadarMosaicGl {
     gl.activeTexture(gl.TEXTURE1)
     gl.bindTexture(gl.TEXTURE_2D, this.lut)
     gl.activeTexture(gl.TEXTURE2)
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.annos)
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.marks)
     gl.uniform1i(loc.frames, 0)
     gl.uniform1i(loc.lut, 1)
-    gl.uniform1i(loc.annos, 2)
-    gl.uniform1i(loc.hasAnnos, this.hasAnnotations ? 1 : 0)
+    gl.uniform1i(loc.marksTex, 2)
     gl.uniform2f(loc.size, w, h)
     gl.uniform1f(loc.alpha, MOSAIC_ALPHA)
     gl.uniform1i(loc.count, count)
     gl.uniform1i(loc.smooth, this.smooth ? 1 : 0)
     gl.uniform4fv(loc.disc, disc)
     gl.uniform1iv(loc.layer, layer)
+    gl.uniform1i(loc.marksOn, anyMarks ? 1 : 0)
+    gl.uniform1iv(loc.markLayer, markLayer)
+    gl.uniform3fv(loc.inkBlack, new Float32Array(look.ink.black))
+    gl.uniform3fv(loc.inkRed, new Float32Array(look.ink.red))
+    gl.uniform3fv(loc.halo, new Float32Array(look.ink.halo))
+    gl.uniform4fv(loc.markGeom, markGeom)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    this.drawLabels(labelDiscs, w, h, look.scale)
     return true
+  }
+
+  /**
+   * The storm-cell numbers, as the last pass. A failure drops the numbers only:
+   * the rain and the lines are already drawn, and the error is not repeated.
+   */
+  private drawLabels(discs: readonly LabelDisc[], w: number, h: number, scale: number): void {
+    if (!discs.length || !this.labels || this.labelsBroken) return
+    try {
+      this.labels.draw(
+        placeStormNumbers(discs, { minHeightPx: LABEL_MIN_HEIGHT_CSS * scale, padPx: LABEL_PAD_CSS * scale }),
+        w,
+        h,
+        scale,
+      )
+    } catch (err) {
+      this.labelsBroken = true
+      console.warn('radar mosaic: storm numbers dropped', err)
+    }
   }
 
   dispose(): void {
@@ -429,27 +380,33 @@ export class RadarMosaicGl {
     const gl = this.gl
     if (!gl.isContextLost()) {
       if (this.frames) gl.deleteTexture(this.frames)
+      if (this.marks) gl.deleteTexture(this.marks)
       if (this.lut) gl.deleteTexture(this.lut)
-      if (this.annos) gl.deleteTexture(this.annos)
       if (this.program) gl.deleteProgram(this.program)
       if (this.vao) gl.deleteVertexArray(this.vao)
     }
-    this.frames = this.lut = this.annos = this.program = this.vao = null
+    this.labels?.dispose()
+    this.labels = null
+    this.frames = this.marks = this.lut = this.program = this.vao = null
     this.scratch = null
   }
 
   /** Build the program, the lookup texture and the VAO. Used on create and on context restore. */
   private init(): boolean {
     const gl = this.gl
-    this.frames = this.lut = this.annos = this.program = this.vao = null
+    this.labels?.dispose()
+    this.labels = null
+    this.frames = this.marks = this.lut = this.program = this.vao = null
     this.loc = null
     this.layers = 0
     this.edge = 0
     this.slotUrl = []
+    this.markLayers = 0
+    this.markEdge = 0
+    this.markSlotUrl = []
+    this.failedMarks.clear()
     this.palette = null
-    this.hasAnnotations = false
     this.indexer = null
-    this.classifier = null
     this.failed.clear()
 
     const vs = compile(gl, gl.VERTEX_SHADER, VERTEX_SHADER)
@@ -474,17 +431,30 @@ export class RadarMosaicGl {
     this.loc = {
       frames: gl.getUniformLocation(program, 'u_frames'),
       lut: gl.getUniformLocation(program, 'u_lut'),
-      annos: gl.getUniformLocation(program, 'u_annos'),
-      hasAnnos: gl.getUniformLocation(program, 'u_has_annos'),
       size: gl.getUniformLocation(program, 'u_size'),
       alpha: gl.getUniformLocation(program, 'u_alpha'),
       count: gl.getUniformLocation(program, 'u_count'),
       smooth: gl.getUniformLocation(program, 'u_smooth'),
       disc: gl.getUniformLocation(program, 'u_disc'),
       layer: gl.getUniformLocation(program, 'u_layer'),
+      marksTex: gl.getUniformLocation(program, 'u_marks'),
+      markLayer: gl.getUniformLocation(program, 'u_mark_layer'),
+      marksOn: gl.getUniformLocation(program, 'u_marks_on'),
+      inkBlack: gl.getUniformLocation(program, 'u_ink_black'),
+      inkRed: gl.getUniformLocation(program, 'u_ink_red'),
+      halo: gl.getUniformLocation(program, 'u_halo'),
+      markGeom: gl.getUniformLocation(program, 'u_mark_geom'),
     }
     this.vao = gl.createVertexArray()
 
+    // The storm-number labels are optional: without them the mosaic still draws.
+    this.labelsBroken = false
+    try {
+      this.labels = new RadarLabelPass(gl)
+    } catch (err) {
+      this.labels = null
+      console.warn('radar mosaic: storm number labels unavailable', err)
+    }
     this.lut = gl.createTexture()
     gl.bindTexture(gl.TEXTURE_2D, this.lut)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
@@ -494,7 +464,20 @@ export class RadarMosaicGl {
 
     const maxArrayLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number
     this.maxLayers = Math.max(0, Math.min(maxArrayLayers, MOSAIC_MAX_STATIONS))
-    return this.maxLayers > 0
+    if (this.maxLayers <= 0) return false
+
+    // 1x1 placeholder for the marking sampler, so it is always bound.
+    this.marks = gl.createTexture()
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.marks)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RG8, 1, 1, 1)
+    this.markLayers = 1
+    this.markEdge = 1
+    this.markSlotUrl = ['']
+    return true
   }
 
   private setPalette(palette: readonly string[]): void {
@@ -504,8 +487,7 @@ export class RadarMosaicGl {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildPaletteLut(palette))
     this.palette = palette
     this.indexer = createColourIndexer(palette)
-    this.classifier = createEchoClassifier(palette)
-    // Indices depend on the palette, so every layer is stale.
+    // Indices depend on the palette, so every frame layer is stale. Markings do not.
     this.slotUrl = this.slotUrl.map(() => '')
   }
 
@@ -526,34 +508,30 @@ export class RadarMosaicGl {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, edge, edge, depth)
     if (gl.getError() !== gl.NO_ERROR) throw new Error('radar mosaic: texture allocation failed')
-
-    if (this.annos) gl.deleteTexture(this.annos)
-    this.annos = gl.createTexture()
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.annos)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    // Non-annotated products allocate 1x1 dummy layers; annotated products allocate full edge x edge.
-    const annoEdge = this.hasAnnotations ? edge : 1
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, annoEdge, annoEdge, depth)
-    if (gl.getError() !== gl.NO_ERROR) throw new Error('radar mosaic: texture allocation failed')
-
     this.edge = edge
     this.layers = depth
     this.slotUrl = new Array<string>(depth).fill('')
   }
 
-  /** A layer for `url` that no other frame in `needed` is using. */
-  private freeSlot(needed: Set<string>): number {
-    let i = this.slotUrl.indexOf('')
-    if (i >= 0) return i
-    i = this.slotUrl.findIndex(u => !needed.has(u))
-    if (i < 0) throw new Error('radar mosaic: no free layer')
-    return i
+  /** Same as allocate, for the marking layers (RG8). */
+  private allocateMarks(edge: number, needed: number): void {
+    const gl = this.gl
+    const depth = Math.max(1, Math.min(this.maxLayers, Math.max(needed, this.markLayers)))
+    if (this.marks) gl.deleteTexture(this.marks)
+    this.marks = gl.createTexture()
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.marks)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RG8, edge, edge, depth)
+    if (gl.getError() !== gl.NO_ERROR) throw new Error('radar mosaic: marking allocation failed')
+    this.markEdge = edge
+    this.markLayers = depth
+    this.markSlotUrl = new Array<string>(depth).fill('')
   }
 
-  private uploadLayerEchoOnly(slot: number, url: string, indices: Uint8Array): void {
+  private uploadLayer(slot: number, url: string, indices: Uint8Array): void {
     const gl = this.gl
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.frames)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
@@ -561,23 +539,33 @@ export class RadarMosaicGl {
     this.slotUrl[slot] = url
   }
 
-  private uploadLayer(slot: number, url: string, indices: Uint8Array, annotations: Uint8ClampedArray): void {
+  private uploadMarks(slot: number, url: string, cov: Uint8Array): void {
+    const edge = this.markEdge
+    if (cov.length !== edge * edge * 2) throw new Error('radar mosaic: marking size mismatch')
     const gl = this.gl
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.frames)
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.marks)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, slot, this.edge, this.edge, 1, gl.RED, gl.UNSIGNED_BYTE, indices)
-
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.annos)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, slot, this.edge, this.edge, 1, gl.RGBA, gl.UNSIGNED_BYTE, annotations)
-    this.slotUrl[slot] = url
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, slot, edge, edge, 1, gl.RG, gl.UNSIGNED_BYTE, cov)
+    this.markSlotUrl[slot] = url
   }
 
   /**
-   * The frame at `edge` x `edge` as palette indices (echo only, byte-for-byte old path).
+   * Coverage of one station's markings, from its rain and combined images
+   * (or, for an `alone` station, from the combined image by colour alone).
    * Reads pixels back, so it throws on a tainted source.
    */
-  private indicesOf(source: CanvasImageSource, edge: number): Uint8Array {
+  private coverageOf(d: MosaicDisc, edge: number, rain?: Uint8ClampedArray): Uint8Array {
+    const annotated = this.pixelsOf(d.marks!.bitmap, edge)
+    if (d.alone) return markingCoverageByColour(annotated)
+    // Red is drawn as storm numbers when they were read; otherwise it stays in the lines.
+    return markingCoverage(rain ?? this.pixelsOf(d.bitmap, edge), annotated, { red: d.marks!.numbers === undefined })
+  }
+
+  /**
+   * The image at `edge` x `edge` as RGBA bytes. Reads pixels back, so it
+   * throws on a tainted source.
+   */
+  private pixelsOf(source: CanvasImageSource, edge: number): Uint8ClampedArray {
     if (!this.indexer) throw new Error('radar mosaic: no palette')
     if (!this.scratch) {
       const canvas = document.createElement('canvas')
@@ -593,36 +581,7 @@ export class RadarMosaicGl {
       ctx.imageSmoothingQuality = 'high'
       ctx.clearRect(0, 0, edge, edge)
       ctx.drawImage(source, 0, 0, edge, edge)
-      const data = ctx.getImageData(0, 0, edge, edge).data
-      return paletteIndicesFromRgba(data, this.indexer)
-    } catch (err) {
-      this.scratch = null
-      throw err
-    }
-  }
-
-  /**
-   * The frame at `edge` x `edge` split into palette indices and annotations.
-   * Reads pixels back, so it throws on a tainted source.
-   */
-  private framePixelsOf(source: CanvasImageSource, edge: number): FrameSplitResult {
-    if (!this.classifier) throw new Error('radar mosaic: no palette')
-    if (!this.scratch) {
-      const canvas = document.createElement('canvas')
-      const ctx = canvas.getContext('2d', { willReadFrequently: true })
-      if (!ctx) throw new Error('radar mosaic: 2d context unavailable')
-      this.scratch = { canvas, ctx }
-    }
-    const { canvas, ctx } = this.scratch
-    try {
-      if (canvas.width !== edge) canvas.width = edge
-      if (canvas.height !== edge) canvas.height = edge
-      ctx.imageSmoothingEnabled = true
-      ctx.imageSmoothingQuality = 'high'
-      ctx.clearRect(0, 0, edge, edge)
-      ctx.drawImage(source, 0, 0, edge, edge)
-      const data = ctx.getImageData(0, 0, edge, edge).data
-      return splitFrameRgba(data, this.classifier)
+      return ctx.getImageData(0, 0, edge, edge).data
     } catch (err) {
       // A tainted draw taints this canvas for good; start from a fresh one next time.
       this.scratch = null

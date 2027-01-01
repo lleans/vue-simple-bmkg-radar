@@ -19,6 +19,13 @@ export interface RadarProductInfo {
   summary: string
   // Frames are predictions, not observations: their times are in the future.
   forecast?: boolean
+  // Products that are a plain product with markings drawn on top (wind barbs,
+  // storm cells). Their rain is the plain product's image; see pairWithRain.
+  rainFrom?: string
+  // Its combined image carries numbers (storm cells) too small to survive
+  // downscaling: both images are read at full size, and the numbers are
+  // extracted from the combined one (radarStormNumbers.ts).
+  numbered?: boolean
 }
 
 const PRODUCTS = [
@@ -39,6 +46,7 @@ const PRODUCTS = [
     scale: 'reflectivity',
     summary:
       'CMAX overlaid with HWIND: wind direction and speed (wind barbs), taken from radial velocity data.',
+    rainFrom: 'CMAX',
   },
   {
     code: 'CMAXSSA',
@@ -48,6 +56,8 @@ const PRODUCTS = [
     scale: 'reflectivity',
     summary:
       'CMAX overlaid with SSA (Storm Structure Analysis): the location and structure of thunderstorms. It does not predict how they will move or develop.',
+    rainFrom: 'CMAX',
+    numbered: true,
   },
   {
     code: 'CAPPI005',
@@ -65,6 +75,7 @@ const PRODUCTS = [
     scale: 'reflectivity',
     summary:
       'Reflectivity at 0.5 km altitude overlaid with HWIND: wind direction and speed (wind barbs) at that altitude.',
+    rainFrom: 'CAPPI005',
   },
   {
     code: 'CAPPI010',
@@ -82,6 +93,7 @@ const PRODUCTS = [
     scale: 'reflectivity',
     summary:
       'Reflectivity at 1.0 km altitude overlaid with HWIND: wind direction and speed (wind barbs) at that altitude.',
+    rainFrom: 'CAPPI010',
   },
   {
     code: 'SRI',

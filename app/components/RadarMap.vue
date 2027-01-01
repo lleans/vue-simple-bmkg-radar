@@ -70,13 +70,14 @@ import { createImageQueue } from '~/lib/imageQueue'
 import { archiveStationIds, archiveZoomNotice } from '~/lib/archiveStations'
 import { archiveFrameAt, archiveResolution, archiveTicks } from '~/lib/archiveWindow'
 import { RADAR_SCALES, radarProductInfo } from '~/composables/radarProducts'
-import { mosaicIndexEdge, mosaicPaletteFor, productHasAnnotations } from '~/lib/radarMosaic'
+import { mosaicIndexEdge, mosaicPaletteFor } from '~/lib/radarMosaic'
+import { findStormNumbers, type StormNumber } from '~/lib/radarStormNumbers'
 import { useRadarTimeline } from '~/composables/useRadarTimeline'
 import { getCachedLocation, inCoverage, locationConsent, lookupUserLocation, saveLocationConsent } from '~/composables/useUserLocation'
 import type { UserLocation } from '~/composables/useUserLocation'
 import RadarStationPicker from '~/components/RadarStationPicker.vue'
 import { geoDistanceKm, STATION_RADIUS_KM } from '~/lib/geo'
-import { createBitmapScaler, useRadarCanvasOverlay, BITMAP_DEFAULT_EDGE, type RadarOverlayStation } from '~/composables/useRadarCanvasOverlay'
+import { createBitmapScaler, useRadarCanvasOverlay, BITMAP_DEFAULT_EDGE, type RadarOverlayStation, type StationSource } from '~/composables/useRadarCanvasOverlay'
 import { requestErrorText } from '~/lib/requestError'
 import { Badge } from '~/components/ui/badge'
 import { Button } from '~/components/ui/button'
@@ -1129,6 +1130,8 @@ interface CacheEntry {
   done: boolean
   failed: boolean
   lastUsed: number
+  // Storm-cell numbers, read from the full-size decode (numbered combined images only).
+  numbers?: StormNumber[]
 }
 
 // Draws each frame once into a ~1024px canvas and drops the full-size
@@ -1157,6 +1160,38 @@ const WARM_AHEAD = 2
 // Cache of URLs that failed, so we don't retry a broken frame every tick.
 const FAILED_URLS = new Map<string, number>()
 const proxyFallbacks = new Map<string, string>()
+// Rain image URL -> its combined image URL (markings included), for the
+// combined products. Filled as frames are warmed; cleared on resolution change.
+const annotatedByRain = new Map<string, string>()
+// Combined frames of a numbered product (radarProducts.ts): their numbers are read from the full-size decode.
+const numberedUrls = new Set<string>()
+
+// The numbers of a full-size combined image, or undefined when they cannot be read
+// (the image is then drawn without its numbers; the rain and the lines are not affected).
+function readStormNumbers(img: HTMLImageElement): StormNumber[] | undefined {
+  try {
+    const w = img.naturalWidth
+    const h = img.naturalHeight
+    if (!w || !h) return undefined
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return undefined
+    ctx.drawImage(img, 0, 0)
+    return findStormNumbers(ctx.getImageData(0, 0, w, h).data, w, h)
+  } catch {
+    return undefined
+  }
+}
+
+// A rain frame has failed: its entry failed, or it has no entry because its
+// failure is still recorded (a load of a cleared cache entry can record one).
+function rainFailed(url: string): boolean {
+  const entry = imageCache.get(url)
+  return entry ? entry.failed : FAILED_URLS.has(url)
+}
+
 const failedImageStations = ref<Record<string, true>>({})
 // A failed frame is retried only after this long (frames can appear later).
 const FAIL_RETRY_MS = 5 * 60 * 1000
@@ -1252,6 +1287,7 @@ function startLoad(url: string, entry: CacheEntry) {
     // Draw down to ~1024px immediately, then release the 4084x4084 decode
     // (64 MB) so it is not held for the life of the tab. Frames whose
     // bitmap already exists (cached) skip this entirely.
+    if (numberedUrls.has(url)) entry.numbers = readStormNumbers(img)
     entry.bitmap = bitmapScaler.scale(url, img)
     entry.done = true
     if (entry.bitmap) clearImageFailure(url)
@@ -1271,9 +1307,20 @@ function startLoad(url: string, entry: CacheEntry) {
         const delay = 350 * 2 ** (attempt - 1)
         attempt++
         setTimeout(() => {
-          if (settled || imageCache.get(url) !== entry) return
+          if (settled) return
+          // The entry was cleared while waiting: give up this load, releasing its in-flight slot.
+          if (imageCache.get(url) !== entry) {
+            done()
+            return
+          }
           img.src = url
         }, delay)
+        return
+      }
+      // A load whose cache entry was cleared belongs to nothing any more: its
+      // failure must not be recorded against the URL (it would block a new load).
+      if (imageCache.get(url) !== entry) {
+        done()
         return
       }
       const fallback = proxyFallbacks.get(url)
@@ -1289,6 +1336,10 @@ function startLoad(url: string, entry: CacheEntry) {
       noteImageFailure(url)
       bitmapScaler.dispose(url)
       done()
+      // The rain is gone: the combined image may still carry the echo, so load it.
+      // Only for a combined product, as in stationSource: a plain product can share the URL.
+      const annotated = radarProductInfo(product.value).rainFrom ? annotatedByRain.get(url) : undefined
+      if (annotated) loadImage(annotated)
     }
   }
   attachHandlers()
@@ -1348,16 +1399,18 @@ function protectedUrls(): Set<string> {
   for (const id of visibleIds.value) {
     if (mode.value === 'archive') {
       for (let off = 0; off <= WARM_AHEAD; off++) {
-        const url = targetFrameFor(id, frameIdx.value + off)?.url
-        if (url) keep.add(url)
+        const f = targetFrameFor(id, frameIdx.value + off)
+        if (f?.url) keep.add(f.url)
+        if (f?.annotated_url) keep.add(f.annotated_url)
       }
       continue
     }
     const p = productsByStation.value[id]
     const n = p?.last_hour.length ?? 0
     for (let off = 0; n > 0 && off <= WARM_AHEAD; off++) {
-      const url = p!.last_hour[(frameIdx.value + off) % n]?.url
-      if (url) keep.add(url)
+      const f = p!.last_hour[(frameIdx.value + off) % n]
+      if (f?.url) keep.add(f.url)
+      if (f?.annotated_url) keep.add(f.annotated_url)
     }
   }
   return keep
@@ -1945,9 +1998,16 @@ function targetFrameFor(stationId: string, index: number): RadarFrame | null {
   return archiveFrameAt(stationFrames(stationId), tickTime(index))
 }
 
+// Markings (combined products) are hidden below zoom 6, so their images load only
+// there, or when a rain image fails (see the error path in startLoad).
+function markingsVisible(): boolean {
+  return resolution.value !== 'low'
+}
+
 function warmVisible() {
   // Playhead frames of every station first, then the ones after them.
   const wanted: string[] = []
+  const combined: string[] = []
   for (let off = 0; off <= WARM_AHEAD; off++) {
     for (const id of visibleIds.value) {
       if (isStaleLive(id)) continue
@@ -1957,7 +2017,19 @@ function warmVisible() {
       if (mode.value === 'archive') archiveUrls.add(f.url)
       wanted.push(f.url)
       loadImage(f.url)
+      if (f.annotated_url) {
+        annotatedByRain.set(f.url, f.annotated_url)
+        if (radarProductInfo(product.value).numbered) numberedUrls.add(f.annotated_url)
+        if (mode.value === 'archive') archiveUrls.add(f.annotated_url)
+        // A failed rain stands on its combined image (stationSource), so that one is needed even with markings hidden.
+        if (markingsVisible() || rainFailed(f.url)) combined.push(f.annotated_url)
+      }
     }
+  }
+  // Every rain image is queued before any combined one, so markings never delay the rain.
+  for (const url of combined) {
+    wanted.push(url)
+    loadImage(url)
   }
   // A queued entry that is dropped has to leave the cache too, or loadImage()
   // would treat it as on its way and never request it again.
@@ -1994,28 +2066,32 @@ function frameFor(stationId: string): string | null {
   return target.url
 }
 
-// The template renders straight from the deduped cache rather than binding
-// :src directly, so a re-render for the same frame never issues a request.
-// With the canvas overlay this now only decides whether a station has a
-// drawable frame at all (the pixels are drawn by the overlay layer).
-const imgSrc = (stationId: string): string | undefined => {
+// What a station draws: its rain image, with the combined image when it is loaded
+// (the overlay decides whether to show its markings). When the rain failed but the
+// combined image is in, the combined image stands alone (colour fallback in the mosaic).
+// Null while the rain is still loading, so a missing combined image never delays it.
+function stationSource(stationId: string): StationSource | null {
   // Track cache completion so this recomputes when an image lands.
   void imageEpoch.value
   const url = frameFor(stationId)
-  if (!url) return undefined
-  const entry = imageCache.get(url)
-  // Only render once the bytes are in hand, so we never emit a <img>
-  // that would fire its own network request.
-  if (!entry || entry.failed || !entry.done || !entry.bitmap) return undefined
-  return url
+  if (!url) return null
+  const rain = imageCache.get(url)
+  // Only a combined product has combined images: a plain product can share a rain URL with one.
+  const annotatedUrl = radarProductInfo(product.value).rainFrom ? annotatedByRain.get(url) : undefined
+  const ann = annotatedUrl ? imageCache.get(annotatedUrl) : undefined
+  const annotated = annotatedUrl && ann?.done && !ann.failed && ann.bitmap
+    ? { url: annotatedUrl, bitmap: ann.bitmap, numbers: ann.numbers }
+    : undefined
+  if (rain?.done && !rain.failed && rain.bitmap) return { url, bitmap: rain.bitmap, annotated }
+  if (rainFailed(url) && annotated) return { url: annotated.url, bitmap: annotated.bitmap, annotated, alone: true }
+  return null
 }
 
+// The template only asks whether a station has a drawable frame (its pixels
+// are drawn by the overlay layer). It reads the deduped cache, so a re-render
+// for the same frame never issues a request.
 function stationFrameReady(stationId: string): boolean {
-  void imageEpoch.value
-  const url = frameFor(stationId)
-  if (!url) return false
-  const entry = imageCache.get(url)
-  return !!entry && entry.done && !entry.failed && !!entry.bitmap
+  return stationSource(stationId) !== null
 }
 
 // Per-station render flags, computed once per tick instead of re-running the
@@ -2080,17 +2156,18 @@ const overlayStationsNow = (): RadarOverlayStation[] =>
 const overlay = useRadarCanvasOverlay(
   overlayCanvas,
   () => overlayStationsNow(),
-  id => imgSrc(id) ?? null,
-  (url) => imageCache.get(url)?.bitmap ?? null,
+  stationSource,
   {
     // Palette of the product's colour ramp. All 14 products are drawn through
-    // the mosaic; HWIND and SSA split non-echo annotations at frame upload.
+    // the mosaic. Combined products use their rain's palette; their markings are
+    // a layer of their own.
     palette: () => {
       const info = radarProductInfo(product.value)
       return mosaicPaletteFor(RADAR_SCALES[info.scale].colors)
     },
-    hasAnnotations: () => productHasAnnotations(radarProductInfo(product.value).code),
     edge: () => mosaicIndexEdge(bitmapScaler.edge()),
+    markings: markingsVisible,
+    darkBasemap: () => basemapThemeName() === 'dark',
   },
 )
 
@@ -2148,6 +2225,8 @@ watch(resolution, () => {
   }
   FAILED_URLS.clear()
   proxyFallbacks.clear()
+  annotatedByRain.clear()
+  numberedUrls.clear()
   if (visibleIds.value.size) fetchProducts([...visibleIds.value])
 })
 
@@ -2204,6 +2283,8 @@ function loadStyle(name: BasemapThemeName) {
 let styleToken = 0
 
 function applyBasemapTheme() {
+  // The markings' ink follows the basemap theme; a repaint is all it needs.
+  overlay.schedule()
   if (!map) return
   const token = ++styleToken
   void loadStyle(basemapThemeName()).then((spec) => {
@@ -2369,7 +2450,6 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  cancelAnimationFrame(raf)
   if (visibleTimer) clearTimeout(visibleTimer)
   if (reducedMotionMq) {
     reducedMotionMq.removeEventListener('change', onReducedMotionChange)
@@ -2435,6 +2515,11 @@ function retryFailedStations() {
       imageCache.delete(f.url)
       bitmapScaler.dispose(f.url)
       loadImage(f.url)
+      if (f.annotated_url) {
+        imageCache.delete(f.annotated_url)
+        bitmapScaler.dispose(f.annotated_url)
+        if (markingsVisible()) loadImage(f.annotated_url)
+      }
     }
   }
 }

@@ -15,8 +15,14 @@
 //   - WebGL2 mosaic (radarMosaicGl.ts, preferred): one shader pass over all
 //     stations with a max blend, so overlapping echoes do not wash out. It
 //     reads frame pixels back (getImageData), so it needs a CORS-enabled frame.
-//   - Canvas2D (the original path): one drawImage per station with 'lighten'.
-//     It never reads pixels back, so it works with tainted (no-CORS) frames.
+//     The markings of the combined products (wind barbs, storm numbers) are a
+//     second layer on top, recoloured per theme without a new download.
+//   - Canvas2D (the backup): one drawImage per station with 'lighten', then the
+//     markings of the combined products as their own layer in the theme colours
+//     (radarMarks2d.ts). The markings need the pixels of the rain and of the
+//     combined image: read once per build size and theme, then cached (a zoom
+//     step reuses its build). A tainted frame cannot be read; then the combined
+//     image is drawn as it is.
 //
 // CORS, as measured: the proxied `url` (served via wsrv.nl) answers with
 // access-control-allow-origin: *. The upstream `url_original` allows only
@@ -27,12 +33,30 @@
 // The WebGL context and the 2D context cannot share one canvas. When the mosaic
 // is active, the Canvas2D fallback lives on a sibling canvas, created only when
 // it is first needed (context lost, a tainted frame, or no WebGL2).
+//
+// The mosaic only draws what the Canvas2D path draws; both read the same
+// StationSource, so a station is never on one path and missing on the other.
 
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import type { Ref } from 'vue'
 import type { RadarFrame } from './useRadarApi'
 import { stationStrength } from '~/lib/radarMosaic'
+import { markingCoverage, markingCoverageByColour, markingInk } from '~/lib/radarAnnotations'
+import { marksLayout, marksRgba, withoutDarkMarks } from '~/lib/radarMarks2d'
 import { RadarMosaicGl, type MosaicDisc } from '~/lib/radarMosaicGl'
+import {
+  LABEL_BORDER_CSS,
+  LABEL_BORDER_RGB,
+  LABEL_DIGIT_RGB,
+  LABEL_MIN_HEIGHT_CSS,
+  LABEL_PAD_CSS,
+  LABEL_PLATE_RGB,
+  LABEL_RADIUS_CSS,
+  labelInk,
+  placeStormNumbers,
+  type LabelDisc,
+  type StormNumber,
+} from '~/lib/radarStormNumbers'
 
 // Default backing-bitmap edge per station, in device pixels. The map raises
 // this via setTargetEdge when frames are drawn much larger than this (close
@@ -56,21 +80,175 @@ export interface RadarOverlayStation {
   dimmed: boolean
 }
 
+/**
+ * What a station draws. `url` and `bitmap` are its rain image; `annotated` is
+ * the combined image (markings included) when it is loaded. `alone` means the
+ * rain failed and `bitmap` is the combined image itself.
+ */
+export interface StationSource {
+  url: string
+  bitmap: CanvasImageSource
+  annotated?: { url: string, bitmap: CanvasImageSource, numbers?: StormNumber[] }
+  alone?: boolean
+}
+
 export interface RadarOverlayMosaic {
   // Palette the current product's frames are drawn with, or null when
   // no mosaic is possible (falls back to Canvas2D overlay).
   palette: () => readonly string[] | null
-  // True if frames carry non-echo annotations (wind barbs, storm cells).
-  hasAnnotations?: () => boolean
   // Common backing edge, in pixels, that every frame layer is resampled to.
   edge: () => number
+  // Whether the markings of combined products are drawn (hidden below zoom 6).
+  markings: () => boolean
+  // Dark basemap: markings are drawn white, with a black outline.
+  darkBasemap: () => boolean
+}
+
+// Storm-cell numbers on the Canvas2D fallback: the same plate and digits as the
+// WebGL pass (placeStormNumbers in CSS px here). The digits are cached per
+// number, one canvas each.
+const digitCanvases = new WeakMap<StormNumber, HTMLCanvasElement>()
+const cssRgb = (c: readonly number[]) => `rgb(${c.map(v => Math.round(v * 255)).join(',')})`
+
+function digitCanvas(n: StormNumber): HTMLCanvasElement {
+  const cached = digitCanvases.get(n)
+  if (cached) return cached
+  const canvas = document.createElement('canvas')
+  canvas.width = n.w
+  canvas.height = n.h
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('2d canvas unavailable')
+  const img = ctx.createImageData(n.w, n.h)
+  const [r, g, b] = LABEL_DIGIT_RGB
+  for (let p = 0; p < n.w * n.h; p++) {
+    const o = p * 4
+    img.data[o] = Math.round(r * 255)
+    img.data[o + 1] = Math.round(g * 255)
+    img.data[o + 2] = Math.round(b * 255)
+    img.data[o + 3] = Math.round(labelInk(n.coverage[p]!) * 255)
+  }
+  ctx.putImageData(img, 0, 0)
+  digitCanvases.set(n, canvas)
+  return canvas
+}
+
+// A rounded rectangle path with corner radius r.
+function roundedPath(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  c.beginPath()
+  c.moveTo(x + r, y)
+  c.arcTo(x + w, y, x + w, y + h, r)
+  c.arcTo(x + w, y + h, x, y + h, r)
+  c.arcTo(x, y + h, x, y, r)
+  c.arcTo(x, y, x + w, y, r)
+  c.closePath()
+}
+
+// The pixels of a source drawn at edge x edge (straight alpha). Throws on a
+// tainted source; the caller then draws the combined image instead.
+function pixelsAt(source: CanvasImageSource, edge: number): Uint8ClampedArray {
+  const canvas = document.createElement('canvas')
+  canvas.width = edge
+  canvas.height = edge
+  const c = canvas.getContext('2d', { willReadFrequently: true })
+  if (!c) throw new Error('2d canvas unavailable')
+  c.imageSmoothingEnabled = true
+  c.imageSmoothingQuality = 'high'
+  c.drawImage(source, 0, 0, edge, edge)
+  return c.getImageData(0, 0, edge, edge).data
+}
+
+function canvasOf(rgba: Uint8ClampedArray, edge: number): HTMLCanvasElement {
+  const canvas = document.createElement('canvas')
+  canvas.width = edge
+  canvas.height = edge
+  canvas.getContext('2d')?.putImageData(new ImageData(rgba, edge, edge), 0, 0)
+  return canvas
+}
+
+/**
+ * What one station draws on the Canvas2D path: `rain` replaces its rain image
+ * (when the rain failed: the combined image without its dark markings) and
+ * `marks` is drawn over it. Built at an edge of its own, then drawn at the
+ * station's size.
+ */
+interface MarksEntry {
+  rain: HTMLCanvasElement | null
+  marks: HTMLCanvasElement | null
+  bytes: number
+}
+
+// Build edges, device px. A station is built at the next step up from its size,
+// so a zoom animation reuses one build per step. The edge never goes past the
+// source bitmap (the marks would be blurrier than the rain) or MARKS_MAX_EDGE.
+const MARKS_STEPS = [128, 192, 256, 384, 512, 768, 1024, 1536, 2048]
+const MARKS_MAX_EDGE = 2048
+// Builds kept, by bytes. The most recently used are kept, the oldest dropped.
+const MARKS_CACHE_BYTES = 128 * 1024 * 1024
+
+function marksEdge(device: number, sourceEdge: number): number {
+  const step = MARKS_STEPS.find(v => v >= device) ?? MARKS_MAX_EDGE
+  return Math.max(MARKS_STEPS[0]!, Math.min(step, MARKS_MAX_EDGE, sourceEdge))
+}
+
+/** The rain part and the marks of one station at `edge` px; null when the pixels cannot be read. */
+function buildMarks(src: StationSource, marksOn: boolean, dark: boolean, edge: number, scale: number): MarksEntry | null {
+  const ann = src.annotated
+  if (!ann) return null
+  try {
+    const annPx = pixelsAt(ann.bitmap, edge)
+    let rain: HTMLCanvasElement | null = null
+    let marks: HTMLCanvasElement | null = null
+    if (src.alone) rain = canvasOf(withoutDarkMarks(annPx), edge)
+    if (marksOn) {
+      // No rain image: the dark pixels are the markings. Otherwise the markings
+      // are what the combined image adds to the rain. Red is drawn by
+      // drawNumbers2d when the storm numbers were read: not twice.
+      const coverage = src.alone
+        ? markingCoverageByColour(annPx)
+        : markingCoverage(pixelsAt(src.bitmap, edge), annPx, { red: ann.numbers === undefined })
+      // The marks are built at their own edge: a station of `edge` device px.
+      marks = canvasOf(marksRgba(coverage, edge, markingInk(dark), marksLayout(edge / scale, edge, scale)), edge)
+    }
+    return { rain, marks, bytes: 4 * edge * edge * ((rain ? 1 : 0) + (marks ? 1 : 0)) }
+  } catch {
+    return null
+  }
+}
+
+function drawNumbers2d(
+  c: CanvasRenderingContext2D,
+  stations: RadarOverlayStation[],
+  resolveSource: (stationId: string) => StationSource | null,
+): void {
+  try {
+    const discs: LabelDisc[] = []
+    for (const s of stations) {
+      const numbers = resolveSource(s.id)?.annotated?.numbers
+      if (!numbers?.length || !(s.size > 0)) continue
+      discs.push({ cx: s.x, cy: s.y, radius: s.size / 2, numbers })
+    }
+    const placed = placeStormNumbers(discs, { minHeightPx: LABEL_MIN_HEIGHT_CSS, padPx: LABEL_PAD_CSS })
+    for (const p of placed) {
+      // Plate: the border colour, then the white fill inset by the border width.
+      const r = Math.min(LABEL_RADIUS_CSS, p.w / 2, p.h / 2)
+      const b = LABEL_BORDER_CSS
+      roundedPath(c, p.x, p.y, p.w, p.h, r)
+      c.fillStyle = cssRgb(LABEL_BORDER_RGB)
+      c.fill()
+      roundedPath(c, p.x + b, p.y + b, p.w - 2 * b, p.h - 2 * b, Math.max(r - b, 0))
+      c.fillStyle = cssRgb(LABEL_PLATE_RGB)
+      c.fill()
+      c.drawImage(digitCanvas(p.number), p.x + p.w / 2 - p.cw / 2, p.y + p.h / 2 - p.ch / 2, p.cw, p.ch)
+    }
+  } catch {
+    // The numbers are dropped; the rain and the lines are already drawn.
+  }
 }
 
 export const useRadarCanvasOverlay = (
   canvasRef: Ref<HTMLCanvasElement | null>,
   getStations: () => RadarOverlayStation[],
-  resolveFrame: (stationId: string) => string | null,
-  resolveBitmap: (url: string) => CanvasImageSource | null,
+  resolveSource: (stationId: string) => StationSource | null,
   mosaic: RadarOverlayMosaic,
 ) => {
   const ready = ref(false)
@@ -141,24 +319,24 @@ export const useRadarCanvasOverlay = (
     const el = canvasRef.value
     const palette = mosaic.palette()
     if (!gl || !gl.usable || !el || !palette) return false
-    const hasAnnotations = mosaic.hasAnnotations ? mosaic.hasAnnotations() : false
+    const marksOn = mosaic.markings()
     const discs: MosaicDisc[] = []
     for (const s of stations) {
-      const url = resolveFrame(s.id)
-      if (!url) continue
-      const bmp = resolveBitmap(url)
-      if (!bmp) continue
+      const src = resolveSource(s.id)
+      if (!src) continue
       if (!(s.size > 0)) continue
       discs.push({
-        url,
-        bitmap: bmp,
+        url: src.url,
+        bitmap: src.bitmap,
         cx: s.x * dpr,
         cy: s.y * dpr,
         radius: (s.size / 2) * dpr,
         strength: stationStrength(s.dimmed),
+        marks: marksOn ? src.annotated : undefined,
+        alone: src.alone,
       })
     }
-    return gl.draw(discs, palette, mosaic.edge(), hasAnnotations)
+    return gl.draw(discs, palette, mosaic.edge(), { ink: markingInk(mosaic.darkBasemap()), scale: dpr })
   }
 
   function paint() {
@@ -191,20 +369,41 @@ export const useRadarCanvasOverlay = (
     // inside the loop forces offscreen GPU render-pass breaks.
     c.globalCompositeOperation = 'lighten'
 
+    const marksOn = mosaic.markings()
+    const dark = mosaic.darkBasemap()
+    const marked: Array<{ s: RadarOverlayStation, marks: HTMLCanvasElement }> = []
     for (const s of stations) {
-      const url = resolveFrame(s.id)
-      if (!url) continue
-      const bmp = resolveBitmap(url)
-      if (!bmp) continue
+      const src = resolveSource(s.id)
+      if (!src) continue
       const size = s.size
       if (!(size > 0)) continue
+      let bmp: CanvasImageSource = src.bitmap
+      // With markings hidden a combined image is drawn as its rain only; a
+      // combined image with no rain image (alone) is never drawn as it is.
+      if (src.annotated && (marksOn || src.alone)) {
+        const entry = marksFor(src, marksOn, dark, size)
+        if (entry) {
+          bmp = entry.rain ?? src.bitmap
+          if (entry.marks) marked.push({ s, marks: entry.marks })
+        } else {
+          // The pixels cannot be read: the combined image as it is.
+          bmp = src.annotated.bitmap
+        }
+      }
       c.globalAlpha = s.opacity
       // The bitmap is already circular-clipped during downscaling, so we draw directly
       c.drawImage(bmp, s.x - size / 2, s.y - size / 2, size, size)
     }
 
-    c.globalAlpha = 1
+    // The markings go over all the rain, as the WebGL layer does.
     c.globalCompositeOperation = 'source-over'
+    for (const { s, marks } of marked) {
+      c.globalAlpha = s.opacity
+      c.drawImage(marks, s.x - s.size / 2, s.y - s.size / 2, s.size, s.size)
+    }
+
+    c.globalAlpha = 1
+    if (marksOn) drawNumbers2d(c, stations, resolveSource)
   }
 
   /**
@@ -232,6 +431,34 @@ export const useRadarCanvasOverlay = (
 
   let observer: ResizeObserver | null = null
 
+  // Builds per "annotated URL | rain or alone | theme | build edge" (see
+  // MARKS_CACHE_BYTES). null: the pixels could not be read for that station.
+  const marksCache = new Map<string, MarksEntry | null>()
+
+  function marksFor(src: StationSource, marksOn: boolean, dark: boolean, size: number): MarksEntry | null {
+    const ann = src.annotated!
+    const theme = marksOn ? (dark ? 'dark' : 'light') : 'off'
+    const edge = marksEdge(size * dpr, (ann.bitmap as { width: number }).width)
+    const key = `${ann.url}|${src.alone ? 'alone' : 'rain'}|${theme}|${edge}`
+    const hit = marksCache.get(key)
+    if (hit !== undefined) {
+      // Move to the end: the front is dropped first.
+      marksCache.delete(key)
+      marksCache.set(key, hit)
+      return hit
+    }
+    const entry = buildMarks(src, marksOn, dark, edge, dpr)
+    marksCache.set(key, entry)
+    let bytes = 0
+    for (const e of marksCache.values()) bytes += e?.bytes ?? 0
+    for (const [k, e] of marksCache) {
+      if (bytes <= MARKS_CACHE_BYTES) break
+      marksCache.delete(k)
+      bytes -= e?.bytes ?? 0
+    }
+    return entry
+  }
+
   onMounted(() => {
     const el = canvasRef.value
     if (el) {
@@ -258,6 +485,7 @@ export const useRadarCanvasOverlay = (
     sibling = null
     ctx = null
     ctxEl = null
+    marksCache.clear()
   })
 
   /**
